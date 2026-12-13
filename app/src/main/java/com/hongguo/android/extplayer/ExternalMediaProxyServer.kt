@@ -192,9 +192,10 @@ internal class LoopbackMediaServer(
         }
 
         fun closeAllSources(keepTag: Any?, keepSource: SeekableMediaSource?) {
-            if (singleSource != null && singleSource !== keepSource &&
+            val s = singleSource
+            if (s != null && s !== keepSource &&
                 (keepTag == null || singleSessionTag !== keepTag)) {
-                runCatching { singleSource.close() }
+                runCatching { s.close() }
             }
             slots?.forEach { slot ->
                 synchronized(slot.slotLock) {

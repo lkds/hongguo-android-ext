@@ -394,8 +394,8 @@ class Mp4ToTsRemuxerTest {
     private fun inspectWithMedia3TsExtractor(tsBytes: ByteArray): Pair<List<String>, Int> {
         val formats = mutableListOf<String>()
         var samples = 0
-        val stream = ByteArrayInputStream(tsBytes)
-        val input = DefaultExtractorInput(stream::read, 0L, tsBytes.size.toLong())
+        var stream = ByteArrayInputStream(tsBytes)
+        var input = DefaultExtractorInput(stream::read, 0L, tsBytes.size.toLong())
         @Suppress("DEPRECATION")
         val extractor = TsExtractor()
         extractor.init(object : ExtractorOutput {
@@ -444,8 +444,17 @@ class Mp4ToTsRemuxerTest {
         })
 
         val pos = PositionHolder()
-        while (extractor.read(input, pos) == Extractor.RESULT_CONTINUE) {
-            // Drain all TS packets
+        var steps = 0
+        while (steps++ < 10_000) {
+            when (extractor.read(input, pos)) {
+                Extractor.RESULT_CONTINUE -> continue
+                Extractor.RESULT_SEEK -> {
+                    val seekPos = pos.position.coerceIn(0L, tsBytes.size.toLong()).toInt()
+                    stream = ByteArrayInputStream(tsBytes, seekPos, tsBytes.size - seekPos)
+                    input = DefaultExtractorInput(stream::read, seekPos.toLong(), tsBytes.size.toLong())
+                }
+                else -> break
+            }
         }
         extractor.release()
         return formats to samples
