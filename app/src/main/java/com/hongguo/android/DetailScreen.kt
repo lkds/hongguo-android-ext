@@ -44,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import com.hongguo.android.extplayer.LocalExternalPlayerHost
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.key
@@ -148,6 +149,12 @@ private fun CinemaDetailContent(
         ?: detail?.episodes?.firstOrNull()?.index
 
     val allDownloads by model.downloadManager.downloads.collectAsStateWithLifecycle()
+    val extHost = LocalExternalPlayerHost.current
+    val targetEpisodeIndex = if (detail != null && state.episodePosition in detail.episodes.indices) {
+        state.episodePosition
+    } else {
+        0
+    }
     val downloadedEpisodeIds = remember(card.id, allDownloads) {
         allDownloads.filter { it.series.id == card.id && it.state == DownloadState.COMPLETED }
             .mapTo(HashSet()) { it.episode.id }
@@ -170,7 +177,13 @@ private fun CinemaDetailContent(
                     reverseOrder = !reverseOrder
                     range = -1
                 },
-                onPlay = model::playEpisode,
+                onPlay = { index ->
+                    if (extHost?.shouldAutoLaunch() == true) {
+                        extHost.prepareAndLaunch(detail, index)
+                    } else {
+                        model.playEpisode(index)
+                    }
+                },
                 onDownload = { downloadPickerOpen = true },
             )
         }
@@ -367,7 +380,7 @@ private fun CinemaDetailContent(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
                     ) {
-                        DetailActions(card, detail, favorite, episodeLabel, state.loadingDetail, model, accountModel)
+                        DetailActions(card, detail, favorite, episodeLabel, targetEpisodeIndex, state.resumePositionMs, state.loadingDetail, model, accountModel)
                     }
                 }
 
@@ -501,17 +514,28 @@ private fun DetailActions(
     detail: DramaDetail?,
     favorite: Boolean,
     episodeLabel: Int?,
+    targetEpisodeIndex: Int,
+    resumePositionMs: Long,
     loading: Boolean,
     model: HongguoViewModel,
     accountModel: AccountViewModel,
 ) {
+    val extHost = LocalExternalPlayerHost.current
+    val autoExternal = extHost != null && extHost.configVersion >= 0 && extHost.config.autoLaunch &&
+        extHost.config.targetPackage != com.hongguo.android.extplayer.ExternalPlayerPrefs.TARGET_INTERNAL
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Button(
-            onClick = model::openPlayer,
+            onClick = {
+                if (detail != null && detail.episodes.isNotEmpty() && extHost?.shouldAutoLaunch() == true) {
+                    extHost.prepareAndLaunch(detail, targetEpisodeIndex)
+                } else {
+                    model.openPlayer()
+                }
+            },
             enabled = detail != null && detail.episodes.isNotEmpty(),
             colors = ButtonDefaults.buttonColors(containerColor = Orange, contentColor = OnOrange),
             shape = RoundedCornerShape(14.dp),
@@ -521,7 +545,7 @@ private fun DetailActions(
             Spacer(Modifier.width(6.dp))
             Text(
                 text = when {
-                    episodeLabel != null -> "立即播放 第 $episodeLabel 集"
+                    episodeLabel != null -> if (autoExternal) "立即外播 第 $episodeLabel 集" else "立即播放 第 $episodeLabel 集"
                     detail != null -> "暂无可播放剧集"
                     loading -> "正在读取选集…"
                     else -> "暂时无法播放"
@@ -531,6 +555,44 @@ private fun DetailActions(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+
+        if (extHost != null) {
+            Surface(
+                onClick = {
+                    extHost.openPicker(
+                        detail = detail,
+                        episodePosition = targetEpisodeIndex,
+                        resumePositionMs = resumePositionMs,
+                    )
+                },
+                shape = RoundedCornerShape(14.dp),
+                color = if (autoExternal) SoftOrange else CardSurface,
+                border = BorderStroke(1.dp, if (autoExternal) AccentBorder else Line),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("detail_external_player"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = AppIcons.LiveTv,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp),
+                        tint = if (autoExternal) AccentInk else Ink,
+                    )
+                    Text(
+                        text = "外播",
+                        color = if (autoExternal) AccentInk else Ink,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
 
         val accountState by accountModel.state.collectAsStateWithLifecycle()

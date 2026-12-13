@@ -142,6 +142,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hongguo.account.AccountSessionStatus
 import com.hongguo.android.danmaku.DanmakuOverlay
 import com.hongguo.android.danmaku.DanmakuPrefs
+import com.hongguo.android.extplayer.ExternalPlayerPrefs
+import com.hongguo.android.extplayer.LocalExternalPlayerHost
 import androidx.media3.common.Player
 import android.widget.Toast
 import kotlinx.coroutines.Job
@@ -494,6 +496,59 @@ private fun EpisodePager(state: HongguoUiState, model: HongguoViewModel, detail:
         autoEnterEnabled = state.autoPictureInPicture && !state.backgroundPlayback && active && activeVideo != null && !sheetOpen,
         playing = playback.isPlaying, videoWidth = playback.videoWidth, videoHeight = playback.videoHeight,
         onTogglePlay = togglePlayback)
+    val extHost = LocalExternalPlayerHost.current
+    val launchExternalPlayback: () -> Unit = {
+        val host = extHost
+        if (host != null) {
+            val posMs = playback.positionMs.coerceAtLeast(0L)
+            val currentVideo = activeVideo
+            val pauseCurrent: () -> Unit = {
+                playback.player?.pause()
+                if (currentVideo != null) {
+                    model.savePosition(detail.episodes[selected].id, posMs, currentVideo.requestId, playback.durationMs, force = true)
+                }
+            }
+            val cfgTarget = host.config.targetPackage
+            val forceChooser = cfgTarget == ExternalPlayerPrefs.TARGET_INTERNAL || cfgTarget.isBlank()
+            if (currentVideo != null) {
+                host.launchPrepared(
+                    detail = detail,
+                    episodePosition = selected,
+                    preparedVideo = currentVideo,
+                    positionMs = posMs,
+                    targetOverride = if (forceChooser) "" else cfgTarget,
+                    forceChooser = forceChooser,
+                    onBeforeLaunch = pauseCurrent,
+                )
+            } else {
+                pauseCurrent()
+                host.prepareAndLaunch(
+                    detail = detail,
+                    episodePosition = selected,
+                    targetOverride = if (forceChooser) "" else cfgTarget,
+                    forceChooser = forceChooser,
+                )
+            }
+        }
+    }
+    val openExternalPicker: () -> Unit = {
+        extHost?.openPicker(
+            detail = detail,
+            episodePosition = selected,
+            preloadedVideo = activeVideo,
+            resumePositionMs = playback.positionMs.coerceAtLeast(0L),
+            onBeforeLaunch = {
+                playback.player?.pause()
+                val currentVideo = activeVideo
+                if (currentVideo != null) {
+                    model.savePosition(detail.episodes[selected].id, playback.positionMs.coerceAtLeast(0L), currentVideo.requestId, playback.durationMs, force = true)
+                }
+            },
+        )
+    }
+    val externalPlayerLabel = extHost?.let {
+        ExternalPlayerPrefs.targetDisplayLabel(context, it.config)
+    }
     // The small window shows only the picture.
     val inPip = pip.active
     SyncEpisodeBackgroundPlayback(model, active, playback, pager.isScrollInProgress && scrollSyncing == null, togglePlayback)
@@ -999,6 +1054,7 @@ private fun EpisodePager(state: HongguoUiState, model: HongguoViewModel, detail:
                         { if (!pip.enter()) Toast.makeText(context, "系统未允许小窗播放，可在系统设置中为本应用开启画中画", Toast.LENGTH_LONG).show() }
                     } else null,
                     showSystemStatus = true,
+                    onExternalPlay = if (extHost != null) launchExternalPlayback else null,
                     onMore = { moreSubview = PlayerMoreSubview.MAIN; showMore = true })
             } else {
                 PortraitPlayerTopBar(
@@ -1007,6 +1063,7 @@ private fun EpisodePager(state: HongguoUiState, model: HongguoViewModel, detail:
                     backgroundPlayback = state.backgroundPlayback,
                     onBack = onPlayerBack,
                     onSleepBadge = { moreSubview = PlayerMoreSubview.TIMER; showMore = true },
+                    onExternalPlay = if (extHost != null) launchExternalPlayback else null,
                     onMore = { moreSubview = PlayerMoreSubview.MAIN; showMore = true },
                 )
             }
@@ -1332,6 +1389,9 @@ private fun EpisodePager(state: HongguoUiState, model: HongguoViewModel, detail:
                 onChangeDanmaku = model::setDanmaku,
                 downloadedCount = downloadedEpisodeIds.size,
                 onOpenDownload = { showDownloadPicker = true },
+                externalPlayerLabel = externalPlayerLabel,
+                onExternalPlay = if (extHost != null) launchExternalPlayback else null,
+                onChooseExternalPlayer = if (extHost != null) openExternalPicker else null,
                 onDismiss = { showMore = false; moreSubview = PlayerMoreSubview.MAIN },
             )
         }
@@ -1478,6 +1538,9 @@ private fun EpisodePager(state: HongguoUiState, model: HongguoViewModel, detail:
                     onChangeDanmaku = model::setDanmaku,
                     downloadedCount = downloadedEpisodeIds.size,
                     onOpenDownload = { showDownloadPicker = true },
+                    externalPlayerLabel = externalPlayerLabel,
+                    onExternalPlay = if (extHost != null) launchExternalPlayback else null,
+                    onChooseExternalPlayer = if (extHost != null) openExternalPicker else null,
                     onDismiss = { showMore = false; moreSubview = PlayerMoreSubview.MAIN },
                 )
                 Spacer(Modifier.height(16.dp))
@@ -1614,6 +1677,7 @@ private fun PortraitPlayerTopBar(
     backgroundPlayback: Boolean,
     onBack: () -> Unit,
     onSleepBadge: () -> Unit,
+    onExternalPlay: (() -> Unit)? = null,
     onMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1673,6 +1737,24 @@ private fun PortraitPlayerTopBar(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(AppIcons.Headphones, null, tint = Orange, modifier = Modifier.size(16.dp))
+            }
+            Spacer(Modifier.width(4.dp))
+        }
+        if (onExternalPlay != null) {
+            Row(
+                Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                    .testTag("player_external_play")
+                    .clickable(onClickLabel = "外部播放器播放", onClick = onExternalPlay)
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(AppIcons.LiveTv, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                Text("外播", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.width(4.dp))
         }
@@ -1882,6 +1964,8 @@ internal fun PlayerTopBar(
     showSystemStatus: Boolean = false,
     /** Opens the More settings side panel in landscape full screen. */
     onMore: (() -> Unit)? = null,
+    /** Launches the current episode in the configured external video player. */
+    onExternalPlay: (() -> Unit)? = null,
 ) {
     val safeInsets = statusBarInsets.union(cutoutInsets).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
     Column(modifier.fillMaxWidth().testTag("player_top_bar")
@@ -1916,6 +2000,10 @@ internal fun PlayerTopBar(
             if (onPictureInPicture != null) IconButton(onClick = onPictureInPicture,
                 modifier = Modifier.testTag("player_pip").semantics { contentDescription = "小窗播放" }) {
                 Icon(AppIcons.PictureInPicture, null, tint = Color.White, modifier = Modifier.size(23.dp))
+            }
+            if (onExternalPlay != null) IconButton(onClick = onExternalPlay,
+                modifier = Modifier.testTag("player_external_play").semantics { contentDescription = "外部播放器播放" }) {
+                Icon(AppIcons.LiveTv, null, tint = Color.White, modifier = Modifier.size(23.dp))
             }
             if (onFavorites != null) IconButton(onClick = onFavorites,
                 modifier = Modifier.testTag("player_favorite_options").semantics { contentDescription = if (favorite) "取消收藏" else "收藏" }) {

@@ -3,3 +3,5 @@
 -dontwarn org.openjsse.**
 -dontwarn org.bouncycastle.**
 -dontwarn java.lang.invoke.StringConcatFactory
+-keep class com.hongguo.android.extplayer.ExternalProxyService { *; }
+-keep class com.hongguo.android.extplayer.AoLeiProgressReceiver { *; }

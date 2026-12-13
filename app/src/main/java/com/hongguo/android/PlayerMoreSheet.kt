@@ -98,6 +98,9 @@ internal fun PlayerMoreContent(
     modifier: Modifier = Modifier,
     downloadedCount: Int = 0,
     onOpenDownload: (() -> Unit)? = null,
+    externalPlayerLabel: String? = null,
+    onExternalPlay: (() -> Unit)? = null,
+    onChooseExternalPlayer: (() -> Unit)? = null,
 ) {
     Column(
         modifier = modifier
@@ -123,6 +126,9 @@ internal fun PlayerMoreContent(
                 onCleanScreen = onCleanScreen,
                 downloadedCount = downloadedCount,
                 onOpenDownload = onOpenDownload,
+                externalPlayerLabel = externalPlayerLabel,
+                onExternalPlay = onExternalPlay,
+                onChooseExternalPlayer = onChooseExternalPlayer,
                 onDismiss = onDismiss,
             )
             PlayerMoreSubview.TIMER -> MoreTimerView(
@@ -172,6 +178,9 @@ private fun MoreMainView(
     onCleanScreen: () -> Unit,
     downloadedCount: Int,
     onOpenDownload: (() -> Unit)?,
+    externalPlayerLabel: String?,
+    onExternalPlay: (() -> Unit)?,
+    onChooseExternalPlayer: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val summary = buildString {
@@ -263,6 +272,61 @@ private fun MoreMainView(
                 modifier = Modifier.weight(1f),
                 onClick = onToggleAutoPlayNext,
             )
+        }
+        if (onExternalPlay != null || onChooseExternalPlayer != null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onExternalPlay != null) {
+                    Row(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MoreSheetCardBg)
+                            .border(1.dp, MoreSheetBorder, RoundedCornerShape(12.dp))
+                            .testTag("player_more_external_play")
+                            .clickable(role = Role.Button) {
+                                onDismiss()
+                                onExternalPlay()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(AppIcons.LiveTv, contentDescription = null, tint = MoreSheetAccent, modifier = Modifier.size(18.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text("外部播放器播放", color = Color.White.copy(alpha = 0.92f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                if (!externalPlayerLabel.isNullOrBlank()) {
+                                    Text(externalPlayerLabel, color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                        Icon(AppIcons.ChevronRight, contentDescription = null, tint = Color.White.copy(alpha = 0.55f), modifier = Modifier.size(16.dp))
+                    }
+                }
+                if (onChooseExternalPlayer != null) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MoreSheetCardBg)
+                            .border(1.dp, MoreSheetBorder, RoundedCornerShape(12.dp))
+                            .testTag("player_more_choose_external")
+                            .clickable(role = Role.Button) {
+                                onDismiss()
+                                onChooseExternalPlayer()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(AppIcons.Tune, contentDescription = null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(16.dp))
+                        Text("选择播放器", color = Color.White.copy(alpha = 0.88f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
         }
         if (onOpenDownload != null && !state.offlinePlayback) {
             Row(

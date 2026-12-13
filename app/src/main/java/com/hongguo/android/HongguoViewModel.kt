@@ -38,6 +38,11 @@ import com.hongguo.android.comments.SeriesReviewApi
 import com.hongguo.android.comments.SeriesReviewPage
 import com.hongguo.android.danmaku.DanmakuPrefs
 import com.hongguo.android.danmaku.DanmakuSettings
+import com.hongguo.android.extplayer.ExternalMediaProxyServer
+import com.hongguo.android.extplayer.ExternalPlaybackProgress
+import com.hongguo.android.extplayer.ExternalPlaybackSession
+import com.hongguo.android.extplayer.ExternalPreparedEpisode
+import java.io.IOException
 
 internal val mediaCleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -1969,7 +1974,143 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun releaseVideo(video: PreparedVideo?) {
-        releaseSessionAsync(video?.session)
+        val session = video?.session ?: return
+        if (ExternalMediaProxyServer.isHostingSession(session)) return
+        releaseSessionAsync(session)
+    }
+
+    internal fun currentHistoryOwnerId(): String? = accounts.state.value.profile?.id
+
+    internal fun readableExternalError(error: Throwable): String = readableFailure(error, "准备外播")
+
+    internal suspend fun prepareEpisodeForExternal(
+        detail: DramaDetail,
+        episodePosition: Int,
+        onStage: (String) -> Unit,
+    ): ExternalPreparedEpisode {
+        val current = state.value
+        val index = episodePosition.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        val episode = detail.episodes.getOrNull(index) ?: throw IOException("EMPTY_EPISODES")
+        val historyOwner = accounts.state.value.profile?.id
+        val card = cardFor(detail)
+        val local = completedDownload(detail.id, episode.id)
+        val prepared = local?.let { downloadManager.verifiedVideo(it) }
+            ?: repository.prepare(episode, detail.id, allowFallback = true, quality = current.playbackQuality) { stage, _, _ ->
+                onStage(stage)
+            }
+        val checkpoint = visibleHistoryFor(detail.id, historyOwner)?.let { historyResume(detail.episodes, it) }
+        val positionKey = "${resumeKey(historyOwner, detail.id)}.${episode.id}.position"
+        val savedPosition = checkpoint?.takeIf { it.episodePosition == index }?.positionMs
+            ?: episodePositionCache[positionKey] ?: preferences.getLong(positionKey, 0L)
+        return ExternalPreparedEpisode(
+            card = card,
+            detail = detail,
+            episode = episode,
+            episodePosition = index,
+            video = prepared,
+            resumePositionMs = savedPosition.coerceAtLeast(0L),
+            historyOwner = historyOwner,
+        )
+    }
+
+    internal fun onExternalPlaybackLaunched(prepared: ExternalPreparedEpisode) {
+        flushPendingPlaybackPosition()
+        val store = library.forHistoryOwner(prepared.historyOwner)
+        libraryPersistence.launch {
+            store.recordPlayback(
+                prepared.card,
+                prepared.episode.id,
+                prepared.episode.index,
+                prepared.resumePositionMs,
+            )
+        }
+        val current = state.value
+        if (current.detail?.id == prepared.detail.id) {
+            mutableState.update {
+                it.copy(
+                    episodePosition = prepared.episodePosition,
+                    resumePositionMs = prepared.resumePositionMs,
+                    playbackStatus = "已交给外部播放器",
+                )
+            }
+        }
+    }
+
+    internal fun applyExternalPlaybackProgress(progress: ExternalPlaybackProgress) {
+        ExternalPlaybackSession.markProgressConsumed(progress.seq)
+        val resumePos = if (progress.completed) 0L else progress.positionMs.coerceAtLeast(0L)
+        val historyOwner = accounts.state.value.profile?.id
+        val uploadOwner = accounts.ownerKey
+        val key = resumeKey(historyOwner, progress.seriesId)
+        episodePositionCache["$key.${progress.episodeId}.position"] = resumePos
+        libraryPersistence.launch {
+            preferences.edit()
+                .putLong("$key.${progress.episodeId}.position", resumePos)
+                .putString("$key.episode", progress.episodeId)
+                .putInt("$key.index", progress.episodeIndex)
+                .apply()
+        }
+
+        if (progress.watchedWallMs in 1L..(4L * 60L * 60L * 1000L)) {
+            watchStats.addMillis(progress.watchedWallMs)
+            watchStats.flush()
+        }
+
+        val current = state.value
+        val detail = current.detail?.takeIf { it.id == progress.seriesId }
+        val existingHistory = current.history.firstOrNull { it.card.id == progress.seriesId }
+        val card = detail?.let(::cardFor)
+            ?: existingHistory?.card
+            ?: current.selectedCard?.takeIf { it.id == progress.seriesId }
+            ?: DramaCard(progress.seriesId, "短剧", "", 0, "")
+        val store = library.forHistoryOwner(historyOwner)
+        val now = System.currentTimeMillis()
+        libraryPersistence.launch {
+            val prev = store.state.value.history.firstOrNull { it.card.id == progress.seriesId }
+            if (prev == null || prev.episodeId != progress.episodeId) {
+                store.recordPlayback(card, progress.episodeId, progress.episodeIndex, resumePos)
+            }
+            store.updatePosition(card, progress.episodeId, progress.episodeIndex, progress.positionMs, progress.completed)
+        }
+        if (historyOwner != null && progress.durationMs > 0L) {
+            accounts.reportProgress(
+                LibraryEntry(
+                    card = card,
+                    episodeId = progress.episodeId,
+                    episodeIndex = progress.episodeIndex,
+                    positionMs = progress.positionMs,
+                    updatedAt = now,
+                    completed = progress.completed,
+                ),
+                progress.durationMs,
+                true,
+                uploadOwner,
+            )
+        }
+
+        if (detail != null) {
+            val idx = detail.episodes.indexOfFirst { it.id == progress.episodeId }
+            if (idx >= 0) {
+                if (progress.completed && idx < detail.episodes.lastIndex) {
+                    val nextIdx = idx + 1
+                    val nextEp = detail.episodes[nextIdx]
+                    mutableState.update {
+                        it.copy(
+                            episodePosition = nextIdx,
+                            resumePositionMs = 0L,
+                            playbackStatus = "第 ${progress.episodeIndex} 集已播完，点击可继续第 ${nextEp.index} 集",
+                        )
+                    }
+                } else {
+                    mutableState.update {
+                        it.copy(
+                            episodePosition = idx,
+                            resumePositionMs = resumePos,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun nextEpisode() {

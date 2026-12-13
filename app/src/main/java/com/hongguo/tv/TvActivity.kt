@@ -1,11 +1,15 @@
 package com.hongguo.tv
 
 import android.app.Activity
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,28 +38,86 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hongguo.account.AccountSessionStatus
 import com.hongguo.account.AccountViewModel
 import com.hongguo.android.*
 import com.hongguo.android.R
+import com.hongguo.android.extplayer.AoLeiProgressReceiver
+import com.hongguo.android.extplayer.ExternalPlaybackSession
+import com.hongguo.android.extplayer.ExternalPlayerHost
+import com.hongguo.android.extplayer.ExternalPlayerOverlays
+import com.hongguo.android.extplayer.ExternalPlayerPrefs
+import com.hongguo.android.extplayer.LocalExternalPlayerHost
 
 class TvActivity : ComponentActivity() {
+    private var aoLeiReceiverRegistered = false
+    private val aoLeiProgressReceiver = AoLeiProgressReceiver()
+    private val externalPlayerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        ExternalPlaybackSession.handleActivityResult(this, result.data)
+    }
+
+    override fun onDestroy() {
+        if (aoLeiReceiverRegistered) {
+            runCatching { unregisterReceiver(aoLeiProgressReceiver) }
+            aoLeiReceiverRegistered = false
+        }
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (TvMode.redirectFromTvIfNeeded(this)) return
+        if (!aoLeiReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                aoLeiProgressReceiver,
+                IntentFilter(ExternalPlayerPrefs.ACTION_PLAYBACK_RESULT),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            aoLeiReceiverRegistered = true
+        }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
         setContent {
+            val model: HongguoViewModel = viewModel()
+            val extHost = remember(model) {
+                ExternalPlayerHost(
+                    context = this@TvActivity,
+                    model = model,
+                    scope = lifecycleScope,
+                    launchWithResult = { extIntent -> externalPlayerLauncher.launch(extIntent) },
+                    showMessage = { msg -> Toast.makeText(this@TvActivity, msg, Toast.LENGTH_SHORT).show() },
+                )
+            }
+            LaunchedEffect(model) {
+                ExternalPlaybackSession.progressEvents.collect { progress ->
+                    model.applyExternalPlaybackProgress(progress)
+                }
+            }
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                extHost.refresh()
+                ExternalPlaybackSession.consumePendingProgress()?.let { pending ->
+                    model.applyExternalPlaybackProgress(pending)
+                }
+            }
             HongguoTheme(AppThemeStyle.IMMERSIVE, dark = true, applyToWindow = false) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(Background)
-                        .displayCutoutPadding()
-                        .semantics { testTagsAsResourceId = true },
-                ) {
-                    TelevisionApp(this@TvActivity)
+                CompositionLocalProvider(LocalExternalPlayerHost provides extHost) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(Background)
+                            .displayCutoutPadding()
+                            .semantics { testTagsAsResourceId = true },
+                    ) {
+                        TelevisionApp(this@TvActivity, model)
+                        ExternalPlayerOverlays(extHost)
+                    }
                 }
             }
         }
@@ -77,8 +139,7 @@ private val sections = listOf(
 )
 
 @Composable
-private fun TelevisionApp(activity: Activity) {
-    val model: HongguoViewModel = viewModel()
+private fun TelevisionApp(activity: Activity, model: HongguoViewModel = viewModel()) {
     val account: AccountViewModel = viewModel()
     val updateModel: UpdateViewModel = viewModel()
     val state by model.state.collectAsStateWithLifecycle()

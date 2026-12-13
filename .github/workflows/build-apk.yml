@@ -1,0 +1,175 @@
+name: Build & Verify Android APK
+
+on:
+  push:
+    branches: [extplayer]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release for this run"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag name"
+        type: string
+        default: "v0.9.3-beta.4-ext.1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK components (API 36 & Build-Tools 35)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Decode release keystore from Secrets
+        id: keystore
+        env:
+          EXT_KEYSTORE_BASE64: ${{ secrets.EXT_KEYSTORE_BASE64 }}
+          EXT_STORE_PASSWORD: ${{ secrets.EXT_STORE_PASSWORD }}
+          EXT_KEY_ALIAS: ${{ secrets.EXT_KEY_ALIAS }}
+          EXT_KEY_PASSWORD: ${{ secrets.EXT_KEY_PASSWORD }}
+        run: |
+          if [ -z "$EXT_KEYSTORE_BASE64" ] || [ -z "$EXT_STORE_PASSWORD" ] || [ -z "$EXT_KEY_ALIAS" ] || [ -z "$EXT_KEY_PASSWORD" ]; then
+            echo "::error::Missing signing secrets (EXT_KEYSTORE_BASE64 / EXT_STORE_PASSWORD / EXT_KEY_ALIAS / EXT_KEY_PASSWORD)."
+            exit 1
+          fi
+          printf '%s' "$EXT_KEYSTORE_BASE64" | base64 --decode > ext-release.jks
+          echo "signed_release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests, Lint, Debug & Release APKs
+        env:
+          EXT_STORE_PASSWORD: ${{ secrets.EXT_STORE_PASSWORD }}
+          EXT_KEY_ALIAS: ${{ secrets.EXT_KEY_ALIAS }}
+          EXT_KEY_PASSWORD: ${{ secrets.EXT_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease --stacktrace
+
+      - name: Summarize unit test results
+        run: |
+          python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          if not files:
+              print("::error::No unit test XML reports found")
+              sys.exit(1)
+          tests = failures = errors = skipped = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              tests += int(root.attrib["tests"])
+              failures += int(root.attrib["failures"])
+              errors += int(root.attrib["errors"])
+              skipped += int(root.attrib["skipped"])
+          print(f"suites={len(files)} tests={tests} failures={failures} errors={errors} skipped={skipped}")
+          if failures or errors:
+              sys.exit(1)
+          PY
+
+      - name: Package and verify APKs
+        id: package
+        run: |
+          VERSION_NAME=$(python3 - <<'PY'
+          import re
+          text = open("app/build.gradle.kts", encoding="utf-8").read()
+          m = re.search(r'versionName\s*=.*\.orElse\("([^"]+)"\)', text)
+          print(m.group(1) if m else "0.9.3-beta.4-ext.1")
+          PY
+          )
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p dist
+          RELEASE_APK="dist/hongguo-android-ext-v${VERSION_NAME}.apk"
+          DEBUG_APK="dist/hongguo-android-ext-v${VERSION_NAME}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$RELEASE_APK"
+          cp app/build/outputs/apk/debug/app-debug.apk "$DEBUG_APK"
+
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+          BADGING=$("$AAPT2" dump badging "$RELEASE_APK")
+          echo "$BADGING" | head -n 20
+          echo "$BADGING" | grep -q "package: name='com.hongguo.android.ext'"
+          echo "$BADGING" | grep -q "application-label:'红果外播版'"
+
+          XMLTREE=$("$AAPT2" dump xmltree "$RELEASE_APK" --file AndroidManifest.xml)
+          for token in \
+            "com.oculus.intent.category.2D" \
+            "com.pili.vrplayer" \
+            "com.hongguo.android.extplayer.AoLeiProgressReceiver" \
+            "com.pili.vrplayer.ACTION_PLAYBACK_RESULT" \
+            "com.hongguo.android.extplayer.ExternalProxyService"; do
+            if ! echo "$XMLTREE" | grep -q "$token"; then
+              echo "::error::Missing manifest entry: $token"
+              exit 1
+            fi
+          done
+
+          VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK")
+          echo "$VERIFY_OUT"
+          if [ "${{ steps.keystore.outputs.signed_release }}" = "true" ] && echo "$VERIFY_OUT" | grep -q "CN=Android Debug"; then
+            echo "::error::Release APK was unexpectedly signed with Android Debug certificate!"
+            exit 1
+          fi
+
+      - name: Cleanup keystore file
+        if: always()
+        run: rm -f ext-release.jks
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-android-ext-apks
+          path: dist/
+          retention-days: 30
+
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            app/build/reports/lint-results-debug.*
+            app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish GitHub Release (manual dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          RELEASE_APK="dist/hongguo-android-ext-v${{ steps.package.outputs.version_name }}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RELEASE_APK" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$RELEASE_APK" dist/SHA256SUMS.txt \
+              --target "${{ github.ref_name }}" \
+              --title "红果外播版 ${TAG}" \
+              --notes "基于 OOIUa/hongguo-android 构建的 Meta Quest 3 / 外部播放器（AoLei Pro）适配版本。"
+          fi

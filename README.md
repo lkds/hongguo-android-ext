@@ -1,3 +1,13 @@
+> **红果外播版（`com.hongguo.android.ext`）**：基于 [`OOIUa/hongguo-android`](https://github.com/OOIUa/hongguo-android)（GPL-3.0-only）维护的 **Meta Quest 3 / 外部播放器适配版**。
+>
+> 新增特性：
+> - 支持通过 **AoLei 播放器 Pro（`com.pili.vrplayer`）** 与通用 Android 外播器打开短剧，内置本地 Loopback HTTP Range 代理（即时解密/直出流式分段，无需等全集下载）与 B 站格式弹幕 XML 同步。
+> - 前台媒体保活服务与回传进度同步（本地续播、观看历史、云端进度、本机观看时长统计）。
+> - Quest 3 Horizon OS 2D 面板适配（`com.oculus.intent.category.2D`、可调尺寸窗口、射线微抖动过滤、识别 VR 头显保持完整触控界面）。
+> - 直接下载 APK：[**Releases 最新版本**](https://github.com/lkds/hongguo-android-ext/releases/latest)
+>
+> ---
+
 <div align="center">
 
 <img src="docs/images/logo.png" width="112" alt="红果独立版 logo">

@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
@@ -56,17 +57,23 @@ class UpdateViewModel internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val checkBetaManifest: suspend (UpdateSource, (UpdateSource) -> Unit) -> AppUpdate? = { _, _ -> null },
     private val autoCheckDelayMs: Long = 0L,
+    private val updatesEnabled: Boolean = true,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application,
         application.getSharedPreferences("app_updates", 0),
         { source, onSource ->
+            if (BuildConfig.UPDATE_MANIFEST_URL.isBlank()) {
+                throw IOException("UPDATE_DISABLED_FOR_EXT")
+            }
             UpdateRepository().check(BuildConfig.UPDATE_MANIFEST_URL, BuildConfig.UPDATE_REPOSITORY, source, onSource)
         },
         checkBetaManifest = { source, onSource ->
-            UpdateRepository().checkBeta(BuildConfig.UPDATE_REPOSITORY, source, onSource)
+            if (BuildConfig.UPDATE_MANIFEST_URL.isBlank()) null
+            else UpdateRepository().checkBeta(BuildConfig.UPDATE_REPOSITORY, source, onSource)
         },
         autoCheckDelayMs = STARTUP_AUTO_CHECK_DELAY_MS,
+        updatesEnabled = BuildConfig.UPDATE_MANIFEST_URL.isNotBlank(),
     )
 
     private val installer = UpdateInstaller(application)
@@ -74,7 +81,7 @@ class UpdateViewModel internal constructor(
         source = runCatching {
             UpdateSource.valueOf(preferences.getString("source", UpdateSource.AUTO.name).orEmpty())
         }.getOrDefault(UpdateSource.AUTO),
-        automaticChecksEnabled = preferences.getBoolean("automatic_checks", true),
+        automaticChecksEnabled = if (updatesEnabled) preferences.getBoolean("automatic_checks", true) else false,
         betaUpdatesEnabled = preferences.getBoolean("beta_updates", false),
     ))
     val state = mutableState.asStateFlow()
@@ -90,7 +97,7 @@ class UpdateViewModel internal constructor(
     init {
         // The Activity retains this model across configuration changes. Foreground callbacks
         // only resume installation, so each cold-start model checks once without a daily veto.
-        if (state.value.automaticChecksEnabled) {
+        if (updatesEnabled && state.value.automaticChecksEnabled) {
             if (autoCheckDelayMs > 0L) {
                 delayedAutoCheckJob = viewModelScope.launch {
                     delay(autoCheckDelayMs)
@@ -112,6 +119,10 @@ class UpdateViewModel internal constructor(
     private fun permissionIntent(): Intent = createPermissionIntent?.invoke() ?: installer.permissionIntent()
 
     fun setAutomaticChecksEnabled(enabled: Boolean) {
+        if (!updatesEnabled) {
+            mutableState.update { it.copy(automaticChecksEnabled = false) }
+            return
+        }
         preferences.edit().putBoolean("automatic_checks", enabled).apply()
         if (!enabled) delayedAutoCheckJob?.cancel()
         if (!enabled && !state.value.visible && state.value.checking) {
@@ -153,6 +164,18 @@ class UpdateViewModel internal constructor(
     }
 
     fun checkForUpdates() {
+        if (!updatesEnabled) {
+            mutableState.update {
+                it.copy(
+                    visible = true,
+                    checking = false,
+                    update = null,
+                    error = null,
+                    status = "当前为红果外播独立版（v${BuildConfig.VERSION_NAME}），请手动覆盖安装更新。",
+                )
+            }
+            return
+        }
         val current = state.value
         if (current.downloading || installJob?.isActive == true) {
             mutableState.update { it.copy(visible = true, backgroundDownloading = false) }
@@ -188,6 +211,7 @@ class UpdateViewModel internal constructor(
     }
 
     private fun check(manual: Boolean) {
+        if (!updatesEnabled) return
         delayedAutoCheckJob?.cancel()
         if (state.value.checking) {
             // A manual tap makes the already-running startup request visible. Do not cancel

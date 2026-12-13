@@ -8,17 +8,39 @@ android {
     namespace = "com.hongguo.android"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.hongguo.android"
+        applicationId = "com.hongguo.android.ext"
         minSdk = 26
         targetSdk = 36
         versionCode = providers.gradleProperty("appVersionCode").orElse("60").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("0.9.3-beta.4").get()
-        buildConfigField("String", "UPDATE_REPOSITORY", "\"OOIUa/hongguo-android\"")
-        buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://github.com/OOIUa/hongguo-android/releases/latest/download/update.json\"")
+        versionName = providers.gradleProperty("appVersionName").orElse("0.9.3-beta.4-ext.1").get()
+        buildConfigField("String", "UPDATE_REPOSITORY", "\"lkds/hongguo-android-ext\"")
+        buildConfigField("String", "UPDATE_MANIFEST_URL", "\"\"")
         testInstrumentationRunner = "com.hongguo.android.HongguoTestRunner"
+    }
+    val releaseKeystore = rootProject.file("ext-release.jks")
+    val releaseStorePassword = providers.gradleProperty("extStorePassword")
+        .orElse(providers.environmentVariable("EXT_STORE_PASSWORD")).orNull
+    val releaseKeyAlias = providers.gradleProperty("extKeyAlias")
+        .orElse(providers.environmentVariable("EXT_KEY_ALIAS")).orNull
+    val releaseKeyPassword = providers.gradleProperty("extKeyPassword")
+        .orElse(providers.environmentVariable("EXT_KEY_PASSWORD")).orNull
+    signingConfigs {
+        if (releaseKeystore.isFile &&
+            !releaseStorePassword.isNullOrBlank() &&
+            !releaseKeyAlias.isNullOrBlank() &&
+            !releaseKeyPassword.isNullOrBlank()
+        ) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

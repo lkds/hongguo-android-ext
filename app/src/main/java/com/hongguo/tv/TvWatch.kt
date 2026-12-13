@@ -4,6 +4,7 @@ import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +36,8 @@ import com.hongguo.account.AccountViewModel
 import com.hongguo.android.*
 import com.hongguo.android.danmaku.DanmakuOverlay
 import com.hongguo.android.danmaku.DanmakuPrefs
+import com.hongguo.android.extplayer.ExternalPlayerPrefs
+import com.hongguo.android.extplayer.LocalExternalPlayerHost
 import kotlinx.coroutines.delay
 
 private val panelColor = Color(0xff211e22)
@@ -61,6 +64,7 @@ private fun WatchDetail(state: HongguoUiState, model: HongguoViewModel, account:
     var chooser by rememberSaveable { mutableStateOf(false) }
     val primary = remember { FocusRequester() }
     val back = remember { FocusRequester() }
+    val extHost = LocalExternalPlayerHost.current
     LaunchedEffect(detail != null, state.detailError) {
         if (current != null || state.detailError != null) primary.requestFocus() else back.requestFocus()
     }
@@ -80,8 +84,32 @@ private fun WatchDetail(state: HongguoUiState, model: HongguoViewModel, account:
             state.detailError?.let { Text(it, color = secondaryText); TvButton("重试", model::retryDetails, Modifier.focusRequester(primary)) }
             if (current != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TvButton("播放第 ${current.index} 集", { model.playEpisode(state.episodePosition) }, Modifier.focusRequester(primary).testTag("tv_detail_play"), selected = true)
+                    TvButton(
+                        if (extHost?.shouldAutoLaunch() == true) "外播第 ${current.index} 集" else "播放第 ${current.index} 集",
+                        {
+                            if (detail != null && extHost?.shouldAutoLaunch() == true) {
+                                extHost.prepareAndLaunch(detail, state.episodePosition)
+                            } else {
+                                model.playEpisode(state.episodePosition)
+                            }
+                        },
+                        Modifier.focusRequester(primary).testTag("tv_detail_play"),
+                        selected = true,
+                    )
                     TvButton("选集", { chooser = true }, Modifier.testTag("tv_detail_episodes"))
+                    if (extHost != null && detail != null) {
+                        TvButton("外播", {
+                            val targetPkg = extHost.config.targetPackage
+                            val forceChooser = targetPkg == ExternalPlayerPrefs.TARGET_INTERNAL || targetPkg.isBlank()
+                            extHost.prepareAndLaunch(
+                                detail = detail,
+                                episodePosition = state.episodePosition,
+                                targetOverride = if (forceChooser) "" else targetPkg,
+                                forceChooser = forceChooser,
+                            )
+                        }, Modifier.testTag("tv_detail_external"))
+                        TvButton("选择播放器", { extHost.openPicker(detail, state.episodePosition, resumePositionMs = state.resumePositionMs) }, Modifier.testTag("tv_detail_choose_player"))
+                    }
                 }
             } else if (!state.loadingDetail && state.detailError == null) Text("暂时没有可播放的集数", color = secondaryText)
             val favorited = state.chaseFavorites.any { it.entry.card.id == card.id }
@@ -93,7 +121,11 @@ private fun WatchDetail(state: HongguoUiState, model: HongguoViewModel, account:
             RelatedWorksSection(state, model, account)
         }
     }
-    if (chooser && detail != null) EpisodeChooser(detail, state.episodePosition, { chooser = false }) { index -> chooser = false; model.playEpisode(index) }
+    if (chooser && detail != null) EpisodeChooser(detail, state.episodePosition, { chooser = false }) { index ->
+        chooser = false
+        if (extHost?.shouldAutoLaunch() == true) extHost.prepareAndLaunch(detail, index)
+        else model.playEpisode(index)
+    }
 }
 
 @Composable
@@ -236,7 +268,7 @@ private fun WatchPlayer(state: HongguoUiState, model: HongguoViewModel, account:
                 val status = state.playbackError ?: if (state.preparing) state.preparationStage else state.playbackStatus.replace("上滑观看", "可播放")
                 Text("${libraryPositionLabel(playback.positionMs)} / ${libraryPositionLabel(playback.durationMs)}    $status", color = Color.White, fontSize = 14.sp, maxLines = 2)
                 LinearProgressIndicator(progress = { if (playback.durationMs > 0) (playback.positionMs / playback.durationMs.toFloat()).coerceIn(0f, 1f) else 0f }, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val playLabel = when {
                         state.playbackError != null -> "重试"
                         playback.ended -> "重播"
@@ -253,6 +285,49 @@ private fun WatchPlayer(state: HongguoUiState, model: HongguoViewModel, account:
                     val favorited = state.selectedCard?.let { card -> state.chaseFavorites.any { it.entry.card.id == card.id } } == true
                     TvButton(if (favorited) "已收藏" else "收藏", { state.selectedCard?.let(model::toggleFavorite) }, focusedAction("收藏"), selected = favorited)
                     TvButton("弹幕", { openPanel("弹幕") }, focusedAction("弹幕"))
+                    val extHost = LocalExternalPlayerHost.current
+                    if (extHost != null) {
+                        TvButton("外播", {
+                            val posMs = playback.positionMs.coerceAtLeast(0L)
+                            val video = state.video
+                            val pauseCurrent = {
+                                playback.player?.pause()
+                                if (video != null) {
+                                    model.savePosition(episode.id, posMs, video.requestId, playback.durationMs, force = true)
+                                }
+                            }
+                            val cfgTarget = extHost.config.targetPackage
+                            val forceChooser = cfgTarget == ExternalPlayerPrefs.TARGET_INTERNAL || cfgTarget.isBlank()
+                            if (video != null) {
+                                extHost.launchPrepared(
+                                    detail = detail,
+                                    episodePosition = state.episodePosition,
+                                    preparedVideo = video,
+                                    positionMs = posMs,
+                                    targetOverride = if (forceChooser) "" else cfgTarget,
+                                    forceChooser = forceChooser,
+                                    onBeforeLaunch = pauseCurrent,
+                                )
+                            } else {
+                                pauseCurrent()
+                                extHost.prepareAndLaunch(
+                                    detail = detail,
+                                    episodePosition = state.episodePosition,
+                                    targetOverride = if (forceChooser) "" else cfgTarget,
+                                    forceChooser = forceChooser,
+                                )
+                            }
+                        }, focusedAction("外播"))
+                        TvButton("播放器", {
+                            extHost.openPicker(
+                                detail = detail,
+                                episodePosition = state.episodePosition,
+                                preloadedVideo = state.video,
+                                resumePositionMs = playback.positionMs.coerceAtLeast(0L),
+                                onBeforeLaunch = { playback.player?.pause() },
+                            )
+                        }, focusedAction("播放器"))
+                    }
                 }
             }
         }

@@ -78,6 +78,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.hongguo.account.AccountSection
 import com.hongguo.account.AccountState
+import com.hongguo.android.extplayer.ExternalPlayerPrefs
+import com.hongguo.android.extplayer.ExternalProxyService
+import com.hongguo.android.extplayer.LocalExternalPlayerHost
 import com.hongguo.tv.DisplayMode
 import com.hongguo.tv.TvMode
 import com.hongguo.tv.findActivity
@@ -947,6 +950,14 @@ internal fun ThemeStyleScreen(state: HongguoUiState, model: HongguoViewModel, on
 
 @Composable
 internal fun PlaybackSettingsScreen(state: HongguoUiState, model: HongguoViewModel, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val extHost = LocalExternalPlayerHost.current
+    val proxyRunning by ExternalProxyService.isRunning.collectAsStateWithLifecycle()
+    val extSummary = if (extHost != null && extHost.configVersion >= 0) {
+        extHost.summary()
+    } else {
+        ExternalPlayerPrefs.summary(context)
+    }
     val cardShape = RoundedCornerShape(22.dp)
     val navClearance = LocalNavClearance.current
     Column(
@@ -958,6 +969,60 @@ internal fun PlaybackSettingsScreen(state: HongguoUiState, model: HongguoViewMod
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         PageHeader("播放设置", "返回软件设置", "playback_back", onBack)
+        if (extHost != null) {
+            Surface(
+                shape = cardShape,
+                color = CardSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Line, cardShape),
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_external_player")
+                            .clickable { extHost.openPicker() }
+                            .padding(horizontal = 16.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(SoftOrange),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(AppIcons.LiveTv, null, Modifier.size(19.dp), tint = AccentInk)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("外部播放器", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(extSummary, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(AppIcons.ChevronRight, null, Modifier.size(18.dp), tint = Muted)
+                    }
+                    if (proxyRunning) {
+                        HorizontalDivider(
+                            color = Line.copy(alpha = 0.55f),
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_stop_ext_proxy")
+                                .clickable { extHost.stopProxyService() }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("停止后台外播服务", color = AccentInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Text("运行中", color = StatusOk, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
         Surface(
             shape = cardShape,
             color = CardSurface,
@@ -1780,7 +1845,7 @@ internal fun AboutSoftwareScreen(
                     Image(painterResource(R.drawable.ic_logo), contentDescription = null, modifier = Modifier.size(34.dp))
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("红果独立版", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("红果外播版", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Text(
                         text = "Android ${BuildConfig.VERSION_NAME}（Build ${BuildConfig.VERSION_CODE}）",
                         color = Muted,
@@ -1824,6 +1889,7 @@ internal fun AboutSoftwareScreen(
                                 updateState.downloadedFile != null && update != null -> "v${update.versionName} 已校验就绪，点此安装"
                                 updateState.checking -> "正在检查新版本…"
                                 update != null -> "发现新版 v${update.versionName}，点此下载"
+                                BuildConfig.UPDATE_MANIFEST_URL.isBlank() -> "外播独立版 · 请手动更新"
                                 else -> "当前已是最新版本"
                             },
                             color = Muted,

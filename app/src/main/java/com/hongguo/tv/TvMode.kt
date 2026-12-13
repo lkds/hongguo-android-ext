@@ -28,13 +28,15 @@ internal data class DeviceCapabilities(
     val hasTelevisionFeature: Boolean,
     val hasTouchscreen: Boolean,
     val hasPcFeature: Boolean,
+    val isVrHeadset: Boolean = false,
 ) {
     /**
      * Standard Android TV / Google TV reports UI_MODE_TYPE_TELEVISION or FEATURE_LEANBACK.
      * Domestic TV boxes and projectors sometimes omit Leanback but have neither touchscreen nor PC mode.
+     * VR headsets (Meta Quest / Pico) also omit touchscreen, so keep them in panel/phone mode by default.
      */
     val isTelevision: Boolean
-        get() = uiModeTelevision || hasLeanback || hasTelevisionFeature || (!hasTouchscreen && !hasPcFeature)
+        get() = uiModeTelevision || hasLeanback || hasTelevisionFeature || (!hasTouchscreen && !hasPcFeature && !isVrHeadset)
 }
 
 internal enum class ActivityRoute { PHONE, TV }
@@ -75,6 +77,20 @@ internal object TvMode {
         prefs.edit { putString(PREF_KEY, mode.key) }
     }
 
+    fun isVrHeadset(context: Context): Boolean {
+        val pm = context.packageManager
+        if (pm.hasSystemFeature("android.hardware.vr.headtracking") ||
+            pm.hasSystemFeature("oculus.software.handtracking")) {
+            return true
+        }
+        val manufacturer = android.os.Build.MANUFACTURER.orEmpty().lowercase(java.util.Locale.ROOT)
+        val brand = android.os.Build.BRAND.orEmpty().lowercase(java.util.Locale.ROOT)
+        val model = android.os.Build.MODEL.orEmpty().lowercase(java.util.Locale.ROOT)
+        return manufacturer in setOf("oculus", "meta", "pico") ||
+            brand in setOf("oculus", "meta", "pico") ||
+            model.contains("quest")
+    }
+
     fun capabilities(context: Context): DeviceCapabilities {
         val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         val configTelevision =
@@ -90,6 +106,7 @@ internal object TvMode {
             hasTelevisionFeature = televisionFeature,
             hasTouchscreen = pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN),
             hasPcFeature = pm.hasSystemFeature(FEATURE_PC),
+            isVrHeadset = isVrHeadset(context),
         )
     }
 

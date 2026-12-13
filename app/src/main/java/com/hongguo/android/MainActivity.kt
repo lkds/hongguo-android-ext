@@ -2,12 +2,16 @@ package com.hongguo.android
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.os.Bundle
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
@@ -70,9 +74,16 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hongguo.account.AccountSessionStatus
 import com.hongguo.account.AccountViewModel
+import com.hongguo.android.extplayer.AoLeiProgressReceiver
+import com.hongguo.android.extplayer.ExternalPlaybackSession
+import com.hongguo.android.extplayer.ExternalPlayerHost
+import com.hongguo.android.extplayer.ExternalPlayerOverlays
+import com.hongguo.android.extplayer.ExternalPlayerPrefs
+import com.hongguo.android.extplayer.LocalExternalPlayerHost
 import com.hongguo.tv.TvMode
 
 private val GlassRailWidth = 60.dp
@@ -80,6 +91,52 @@ private val GlassRailMargin = 8.dp
 
 class MainActivity : ComponentActivity() {
     private val pendingOpenDownloads = mutableStateOf(false)
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchSlopExceeded = false
+    private var aoLeiReceiverRegistered = false
+    private val aoLeiProgressReceiver = AoLeiProgressReceiver()
+    private val externalPlayerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        ExternalPlaybackSession.handleActivityResult(this, result.data)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev != null) filterTouchJitter(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    // Dampen Quest 3 VR ray-pointer micro-jitter so clicks register reliably.
+    private fun filterTouchJitter(ev: MotionEvent) {
+        val slop = 14.0f * resources.displayMetrics.density
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchDownX = ev.x
+                touchDownY = ev.y
+                touchSlopExceeded = false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> touchSlopExceeded = true
+            MotionEvent.ACTION_MOVE -> {
+                if (!touchSlopExceeded && ev.pointerCount == 1) {
+                    val dx = ev.x - touchDownX
+                    val dy = ev.y - touchDownY
+                    if (dx * dx + dy * dy < slop * slop) {
+                        ev.setLocation(touchDownX, touchDownY)
+                    } else {
+                        touchSlopExceeded = true
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!touchSlopExceeded && ev.pointerCount == 1) {
+                    ev.setLocation(touchDownX, touchDownY)
+                }
+                touchSlopExceeded = false
+            }
+            MotionEvent.ACTION_CANCEL -> touchSlopExceeded = false
+        }
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -88,10 +145,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        if (aoLeiReceiverRegistered) {
+            runCatching { unregisterReceiver(aoLeiProgressReceiver) }
+            aoLeiReceiverRegistered = false
+        }
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_Hongguo)
         super.onCreate(savedInstanceState)
         if (TvMode.redirectFromPhoneIfNeeded(this)) return
+        if (!aoLeiReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                aoLeiProgressReceiver,
+                IntentFilter(ExternalPlayerPrefs.ACTION_PLAYBACK_RESULT),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            aoLeiReceiverRegistered = true
+        }
         OfflineDownloadManager.get(this)
         if (intent?.getBooleanExtra(OfflineDownloadService.EXTRA_OPEN_DOWNLOADS, false) == true) {
             pendingOpenDownloads.value = true
@@ -99,6 +173,26 @@ class MainActivity : ComponentActivity() {
         applyThemeWindow(storedThemePalette())
         setContent {
             val model: HongguoViewModel = viewModel()
+            val extHost = remember(model) {
+                ExternalPlayerHost(
+                    context = this@MainActivity,
+                    model = model,
+                    scope = lifecycleScope,
+                    launchWithResult = { extIntent -> externalPlayerLauncher.launch(extIntent) },
+                    showMessage = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
+                )
+            }
+            LaunchedEffect(model) {
+                ExternalPlaybackSession.progressEvents.collect { progress ->
+                    model.applyExternalPlaybackProgress(progress)
+                }
+            }
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                extHost.refresh()
+                ExternalPlaybackSession.consumePendingProgress()?.let { pending ->
+                    model.applyExternalPlaybackProgress(pending)
+                }
+            }
             LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
                 model.clearRecommendationPreloads(includeSelected = true)
             }
@@ -128,6 +222,7 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalDetailPictureUnderBar provides { detailPictureUnderBar = it },
                     LocalAccountHeroUnderBar provides { accountHeroUnderBar = it },
+                    LocalExternalPlayerHost provides extHost,
                 ) {
                 val pageStates = rememberSaveableStateHolder()
                 val accountModel: AccountViewModel = viewModel()
@@ -468,6 +563,7 @@ class MainActivity : ComponentActivity() {
                 // A startup update prompt waits until the theme picker has been answered, so two dialogs never stack.
                 UpdateDialogs(updateState, updateModel, this@MainActivity, deferred = state.themeOnboardingPending)
                 ReservationResultDialog(accountState.reservationResult, accountModel::consumeReservationResult)
+                ExternalPlayerOverlays(extHost)
                 }
             }
         }
