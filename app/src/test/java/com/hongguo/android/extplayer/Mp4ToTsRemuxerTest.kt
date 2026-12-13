@@ -391,64 +391,87 @@ class Mp4ToTsRemuxerTest {
         override fun close() = Unit
     }
 
-    private fun inspectWithMedia3TsExtractor(tsBytes: ByteArray): Pair<List<String>, Int> {
+    private data class TsInspectionResult(
+        val mimes: List<String>,
+        val samples: Int,
+        val tracks: List<Pair<Int, Int>>,
+        val endTracksCalled: Boolean,
+        val seekMapCalled: Boolean,
+        val steps: Int,
+        val seeks: Int,
+    )
+
+    private fun inspectWithMedia3TsExtractor(tsBytes: ByteArray): TsInspectionResult {
         val formats = mutableListOf<String>()
+        val tracks = mutableListOf<Pair<Int, Int>>()
         var samples = 0
+        var endTracksCalled = false
+        var seekMapCalled = false
         var stream = ByteArrayInputStream(tsBytes)
         var input = DefaultExtractorInput(stream::read, 0L, tsBytes.size.toLong())
         @Suppress("DEPRECATION")
         val extractor = TsExtractor()
         extractor.init(object : ExtractorOutput {
-            override fun track(id: Int, type: Int): TrackOutput = object : TrackOutput {
-                override fun format(format: Format) {
-                    format.sampleMimeType?.let { formats.add(it) }
-                }
-
-                override fun sampleData(
-                    input: DataReader,
-                    length: Int,
-                    allowEndOfInput: Boolean,
-                    sampleDataPart: Int,
-                ): Int {
-                    val skip = ByteArray(minOf(length, 4096))
-                    var rem = length
-                    while (rem > 0) {
-                        val r = input.read(skip, 0, minOf(skip.size, rem))
-                        if (r <= 0) break
-                        rem -= r
+            override fun track(id: Int, type: Int): TrackOutput {
+                tracks.add(id to type)
+                return object : TrackOutput {
+                    override fun format(format: Format) {
+                        format.sampleMimeType?.let { formats.add(it) }
                     }
-                    return length - rem
-                }
 
-                override fun sampleData(
-                    data: ParsableByteArray,
-                    length: Int,
-                    sampleDataPart: Int,
-                ) {
-                    data.skipBytes(length)
-                }
+                    override fun sampleData(
+                        input: DataReader,
+                        length: Int,
+                        allowEndOfInput: Boolean,
+                        sampleDataPart: Int,
+                    ): Int {
+                        val skip = ByteArray(minOf(length, 4096))
+                        var rem = length
+                        while (rem > 0) {
+                            val r = input.read(skip, 0, minOf(skip.size, rem))
+                            if (r <= 0) break
+                            rem -= r
+                        }
+                        return length - rem
+                    }
 
-                override fun sampleMetadata(
-                    timeUs: Long,
-                    flags: Int,
-                    size: Int,
-                    offset: Int,
-                    cryptoData: TrackOutput.CryptoData?,
-                ) {
-                    samples++
+                    override fun sampleData(
+                        data: ParsableByteArray,
+                        length: Int,
+                        sampleDataPart: Int,
+                    ) {
+                        data.skipBytes(length)
+                    }
+
+                    override fun sampleMetadata(
+                        timeUs: Long,
+                        flags: Int,
+                        size: Int,
+                        offset: Int,
+                        cryptoData: TrackOutput.CryptoData?,
+                    ) {
+                        samples++
+                    }
                 }
             }
 
-            override fun endTracks() = Unit
-            override fun seekMap(seekMap: SeekMap) = Unit
+            override fun endTracks() {
+                endTracksCalled = true
+            }
+
+            override fun seekMap(seekMap: SeekMap) {
+                seekMapCalled = true
+            }
         })
 
         val pos = PositionHolder()
         var steps = 0
+        var seeks = 0
         while (steps++ < 10_000) {
             when (extractor.read(input, pos)) {
                 Extractor.RESULT_CONTINUE -> continue
                 Extractor.RESULT_SEEK -> {
+                    seeks++
                     val seekPos = pos.position.coerceIn(0L, tsBytes.size.toLong()).toInt()
                     stream = ByteArrayInputStream(tsBytes, seekPos, tsBytes.size - seekPos)
                     input = DefaultExtractorInput(stream::read, seekPos.toLong(), tsBytes.size.toLong())
@@ -457,7 +480,15 @@ class Mp4ToTsRemuxerTest {
             }
         }
         extractor.release()
-        return formats to samples
+        return TsInspectionResult(
+            mimes = formats,
+            samples = samples,
+            tracks = tracks,
+            endTracksCalled = endTracksCalled,
+            seekMapCalled = seekMapCalled,
+            steps = steps,
+            seeks = seeks,
+        )
     }
 
     @Test
@@ -484,10 +515,10 @@ class Mp4ToTsRemuxerTest {
             assertEquals(0x47, ts[i].toInt() and 0xFF)
         }
 
-        val (mimes, sampleCount) = inspectWithMedia3TsExtractor(ts)
-        assertTrue("Expected video/avc in $mimes", mimes.contains("video/avc"))
-        assertTrue("Expected audio/mp4a-latm in $mimes", mimes.contains("audio/mp4a-latm"))
-        assertTrue("Expected extracted samples, got $sampleCount", sampleCount >= 4)
+        val info = inspectWithMedia3TsExtractor(ts)
+        assertTrue("Expected video/avc in $info", info.mimes.contains("video/avc"))
+        assertTrue("Expected audio/mp4a-latm in $info", info.mimes.contains("audio/mp4a-latm"))
+        assertTrue("Expected extracted samples, got $info", info.samples >= 4)
     }
 
     @Test
@@ -505,9 +536,9 @@ class Mp4ToTsRemuxerTest {
         val ts = out.toByteArray()
 
         assertEquals(0, ts.size % 188)
-        val (mimes, sampleCount) = inspectWithMedia3TsExtractor(ts)
-        assertTrue("Expected video/hevc in $mimes", mimes.contains("video/hevc"))
-        assertTrue("Expected audio/mp4a-latm in $mimes", mimes.contains("audio/mp4a-latm"))
-        assertTrue("Expected extracted samples, got $sampleCount", sampleCount >= 4)
+        val info = inspectWithMedia3TsExtractor(ts)
+        assertTrue("Expected video/hevc in $info", info.mimes.contains("video/hevc"))
+        assertTrue("Expected audio/mp4a-latm in $info", info.mimes.contains("audio/mp4a-latm"))
+        assertTrue("Expected extracted samples, got $info", info.samples >= 4)
     }
 }

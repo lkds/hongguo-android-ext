@@ -109,7 +109,7 @@ class ExternalPlayerLauncherTest {
                 "com.aolei.vrplayer",
                 "xyz.skybox.player",
                 "org.videolan.vlc",
-                ExternalPlayerOption("com.android.browser", "Browser"),
+                "com.android.browser",
             ),
             sorted.map { it.target },
         )
