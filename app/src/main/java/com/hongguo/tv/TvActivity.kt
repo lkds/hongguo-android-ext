@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -95,16 +96,34 @@ class TvActivity : ComponentActivity() {
                     showMessage = { msg -> Toast.makeText(this@TvActivity, msg, Toast.LENGTH_SHORT).show() },
                 )
             }
+            val lifecycleOwner = LocalLifecycleOwner.current
             LaunchedEffect(model) {
                 ExternalPlaybackSession.progressEvents.collect { progress ->
-                    model.applyExternalPlaybackProgress(progress)
+                    val nextTarget = model.applyExternalPlaybackProgress(progress)
+                    extHost.refresh()
+                    if (nextTarget != null) {
+                        extHost.scheduleAutoNext(nextTarget)
+                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            extHost.consumeAutoNextIfResumed(true)
+                        }
+                    }
+                }
+            }
+            LaunchedEffect(extHost.pendingAutoAdvance) {
+                if (extHost.pendingAutoAdvance != null &&
+                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                ) {
+                    extHost.consumeAutoNextIfResumed(true)
                 }
             }
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 extHost.refresh()
                 ExternalPlaybackSession.consumePendingProgress()?.let { pending ->
-                    model.applyExternalPlaybackProgress(pending)
+                    model.applyExternalPlaybackProgress(pending)?.let { nextTarget ->
+                        extHost.scheduleAutoNext(nextTarget)
+                    }
                 }
+                extHost.consumeAutoNextIfResumed(true)
             }
             HongguoTheme(AppThemeStyle.IMMERSIVE, dark = true, applyToWindow = false) {
                 CompositionLocalProvider(LocalExternalPlayerHost provides extHost) {

@@ -1,6 +1,7 @@
 package com.hongguo.android.extplayer
 
 import android.os.Build
+import com.hongguo.android.Episode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -108,9 +109,31 @@ class ExternalPlayerLauncherTest {
                 "com.aolei.vrplayer",
                 "xyz.skybox.player",
                 "org.videolan.vlc",
-                "com.android.browser",
+                ExternalPlayerOption("com.android.browser", "Browser"),
             ),
             sorted.map { it.target },
         )
+    }
+
+    @Test
+    fun batchSliceTitleAndDanmakuSpecsHandleMultiEpisodeStitching() {
+        val episodes = (1..15).map { idx ->
+            Episode("vid-$idx", idx, "第${idx}集", durationMs = 60_000L)
+        }
+        val slice1 = ExternalPlayerLauncher.computeBatchSlice(episodes, 0, 1)
+        assertEquals(listOf("vid-1"), slice1.map { it.id })
+        assertEquals("测试短剧 第1集 [1080p]", ExternalPlayerLauncher.formatExternalTitle("测试短剧", slice1, "1080p"))
+
+        val slice10 = ExternalPlayerLauncher.computeBatchSlice(episodes, 2, 10)
+        assertEquals(10, slice10.size)
+        assertEquals(3, slice10.first().index)
+        assertEquals(12, slice10.last().index)
+        assertEquals("测试短剧 第3-12集 [1080p]", ExternalPlayerLauncher.formatExternalTitle("测试短剧", slice10, "1080p"))
+
+        val sliceTail = ExternalPlayerLauncher.computeBatchSlice(episodes, 12, ExternalPlayerPrefs.BATCH_ALL)
+        assertEquals(listOf(13, 14, 15), sliceTail.map { it.index })
+
+        val specs = ExternalPlayerLauncher.buildDanmakuSpecs(sliceTail, listOf(50_000L, 65_000L, 70_000L))
+        assertEquals(listOf(0L, 50_000L, 115_000L), specs.map { it.offsetInBatchMs })
     }
 }

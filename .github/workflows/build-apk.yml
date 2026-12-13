@@ -12,7 +12,7 @@ on:
       release_tag:
         description: "Release tag name"
         type: string
-        default: "v0.9.3-beta.4-ext.1"
+        default: "v0.9.3-beta.4-ext.2"
 
 permissions:
   contents: write
@@ -122,7 +122,8 @@ jobs:
             "com.pili.vrplayer" \
             "com.hongguo.android.extplayer.AoLeiProgressReceiver" \
             "com.pili.vrplayer.ACTION_PLAYBACK_RESULT" \
-            "com.hongguo.android.extplayer.ExternalProxyService"; do
+            "com.hongguo.android.extplayer.ExternalProxyService" \
+            "com.hongguo.android.extplayer.ExternalDanmakuFileProvider"; do
             if ! echo "$XMLTREE" | grep -q "$token"; then
               echo "::error::Missing manifest entry: $token"
               exit 1

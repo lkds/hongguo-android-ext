@@ -5,6 +5,7 @@ import com.hongguo.account.protocol.RankEntry
 import com.hongguo.account.protocol.RelatedWork
 import com.hongguo.account.protocol.RelatedWorks
 import android.app.Application
+import android.net.Uri
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import com.hongguo.account.AccountSection
@@ -38,11 +40,20 @@ import com.hongguo.android.comments.SeriesReviewApi
 import com.hongguo.android.comments.SeriesReviewPage
 import com.hongguo.android.danmaku.DanmakuPrefs
 import com.hongguo.android.danmaku.DanmakuSettings
+import com.hongguo.android.extplayer.DanmakuFetchResult
+import com.hongguo.android.extplayer.ExternalAutoAdvanceTarget
+import com.hongguo.android.extplayer.ExternalDanmakuFileProvider
 import com.hongguo.android.extplayer.ExternalMediaProxyServer
 import com.hongguo.android.extplayer.ExternalPlaybackProgress
 import com.hongguo.android.extplayer.ExternalPlaybackSession
+import com.hongguo.android.extplayer.ExternalPlayerLauncher
+import com.hongguo.android.extplayer.ExternalPlayerPrefs
 import com.hongguo.android.extplayer.ExternalPreparedEpisode
+import com.hongguo.android.extplayer.HongguoDanmakuXml
+import com.hongguo.android.extplayer.SeekableMediaSource
 import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 internal val mediaCleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -1983,6 +1994,25 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun readableExternalError(error: Throwable): String = readableFailure(error, "准备外播")
 
+    private var lastAutoAdvanceToken: String? = null
+
+    internal suspend fun prepareEpisodeSourceForExternal(
+        detail: DramaDetail,
+        episode: Episode,
+    ): PreparedVideo {
+        val quality = state.value.playbackQuality
+        val local = completedDownload(detail.id, episode.id)
+        return local?.let { downloadManager.verifiedVideo(it) }
+            ?: repository.prepare(episode, detail.id, allowFallback = true, quality = quality) { _, _, _ -> }
+    }
+
+    internal fun openExternalEpisodeSource(detail: DramaDetail, episode: Episode): SeekableMediaSource {
+        val prepared = runBlocking(Dispatchers.IO) {
+            prepareEpisodeSourceForExternal(detail, episode)
+        }
+        return ExternalMediaProxyServer.createSource(getApplication(), prepared)
+    }
+
     internal suspend fun prepareEpisodeForExternal(
         detail: DramaDetail,
         episodePosition: Int,
@@ -1993,11 +2023,46 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
         val episode = detail.episodes.getOrNull(index) ?: throw IOException("EMPTY_EPISODES")
         val historyOwner = accounts.state.value.profile?.id
         val card = cardFor(detail)
+        val cfg = ExternalPlayerPrefs.readConfig(getApplication())
+
+        val batchSlice = ExternalPlayerLauncher.computeBatchSlice(detail.episodes, index, cfg.batchSize)
+        val danmakuFuture: CompletableFuture<DanmakuFetchResult>? = if (cfg.passDanmaku) {
+            val specs = ExternalPlayerLauncher.buildDanmakuSpecs(
+                batchSlice,
+                batchSlice.map { it.durationMs.takeIf { d -> d > 0L } ?: 90_000L },
+            )
+            CompletableFuture<DanmakuFetchResult>().also { fut ->
+                mediaCleanup.launch {
+                    val result = runCatching { HongguoDanmakuXml.fetchBatch(detail.id, specs) }
+                        .getOrElse { DanmakuFetchResult(HongguoDanmakuXml.emptyXml(), count = 0, succeeded = false) }
+                    fut.complete(result)
+                }
+            }
+        } else null
+
         val local = completedDownload(detail.id, episode.id)
         val prepared = local?.let { downloadManager.verifiedVideo(it) }
             ?: repository.prepare(episode, detail.id, allowFallback = true, quality = current.playbackQuality) { stage, _, _ ->
                 onStage(stage)
             }
+
+        var contentDanmakuUri: Uri? = null
+        var danmakuCount = -1
+        if (cfg.passDanmaku && danmakuFuture != null && cfg.danmakuMode == ExternalPlayerPrefs.DANMAKU_MODE_CONTENT) {
+            val dmResult = withContext(Dispatchers.IO) {
+                runCatching { danmakuFuture.get(1_800L, TimeUnit.MILLISECONDS) }.getOrNull()
+            }
+            if (dmResult != null) {
+                danmakuCount = dmResult.count
+                if (dmResult.succeeded) {
+                    val tempToken = "dm_${detail.id}_${episode.index}_${System.currentTimeMillis()}"
+                    contentDanmakuUri = withContext(Dispatchers.IO) {
+                        ExternalDanmakuFileProvider.writeAndBuildUri(getApplication(), tempToken, dmResult.xml)
+                    }
+                }
+            }
+        }
+
         val checkpoint = visibleHistoryFor(detail.id, historyOwner)?.let { historyResume(detail.episodes, it) }
         val positionKey = "${resumeKey(historyOwner, detail.id)}.${episode.id}.position"
         val savedPosition = checkpoint?.takeIf { it.episodePosition == index }?.positionMs
@@ -2010,6 +2075,9 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
             video = prepared,
             resumePositionMs = savedPosition.coerceAtLeast(0L),
             historyOwner = historyOwner,
+            danmakuFuture = danmakuFuture,
+            contentDanmakuUri = contentDanmakuUri,
+            danmakuCount = danmakuCount,
         )
     }
 
@@ -2036,16 +2104,35 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    internal fun applyExternalPlaybackProgress(progress: ExternalPlaybackProgress) {
+    internal fun syncInternalPlayerIfMismatched() {
+        val now = state.value
+        val detail = now.detail ?: return
+        if (!now.playerOpen || now.preparing) return
+        val ep = detail.episodes.getOrNull(now.episodePosition) ?: return
+        val stale = now.video == null ||
+            now.video.episodeId != ep.id ||
+            (now.video.session != null && !ExternalMediaProxyServer.isHostingSession(now.video.session))
+        if (stale) {
+            playEpisode(now.episodePosition, resumeOverrideMs = now.resumePositionMs, playWhenReady = false)
+        }
+    }
+
+    internal fun applyExternalPlaybackProgress(progress: ExternalPlaybackProgress): ExternalAutoAdvanceTarget? {
         ExternalPlaybackSession.markProgressConsumed(progress.seq)
         val resumePos = if (progress.completed) 0L else progress.positionMs.coerceAtLeast(0L)
         val historyOwner = accounts.state.value.profile?.id
         val uploadOwner = accounts.ownerKey
         val key = resumeKey(historyOwner, progress.seriesId)
+        for (doneEp in progress.completedEpisodes) {
+            episodePositionCache["$key.${doneEp.episodeId}.position"] = 0L
+        }
         episodePositionCache["$key.${progress.episodeId}.position"] = resumePos
         libraryPersistence.launch {
-            preferences.edit()
-                .putLong("$key.${progress.episodeId}.position", resumePos)
+            val editor = preferences.edit()
+            for (doneEp in progress.completedEpisodes) {
+                editor.putLong("$key.${doneEp.episodeId}.position", 0L)
+            }
+            editor.putLong("$key.${progress.episodeId}.position", resumePos)
                 .putString("$key.episode", progress.episodeId)
                 .putInt("$key.index", progress.episodeIndex)
                 .apply()
@@ -2066,6 +2153,10 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
         val store = library.forHistoryOwner(historyOwner)
         val now = System.currentTimeMillis()
         libraryPersistence.launch {
+            for (doneEp in progress.completedEpisodes) {
+                if (doneEp.episodeId == progress.episodeId) continue
+                store.updatePosition(card, doneEp.episodeId, doneEp.episodeIndex, doneEp.durationMs, completed = true)
+            }
             val prev = store.state.value.history.firstOrNull { it.card.id == progress.seriesId }
             if (prev == null || prev.episodeId != progress.episodeId) {
                 store.recordPlayback(card, progress.episodeId, progress.episodeIndex, resumePos)
@@ -2088,29 +2179,94 @@ class HongguoViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        if (detail != null) {
-            val idx = detail.episodes.indexOfFirst { it.id == progress.episodeId }
-            if (idx >= 0) {
-                if (progress.completed && idx < detail.episodes.lastIndex) {
-                    val nextIdx = idx + 1
-                    val nextEp = detail.episodes[nextIdx]
+        if (detail == null) return null
+        val activeIdx = detail.episodes.indexOfFirst { it.id == progress.episodeId }
+        val lastBatchIdx = detail.episodes.indexOfFirst { it.id == progress.lastBatchEpisodeId }
+            .takeIf { it >= 0 } ?: activeIdx
+
+        if (progress.batchCompleted) {
+            if (lastBatchIdx in 0 until detail.episodes.lastIndex) {
+                val nextIdx = lastBatchIdx + 1
+                val nextEp = detail.episodes[nextIdx]
+                val shouldAutoAdvance = ExternalPlayerPrefs.shouldAutoAdvanceExternal(getApplication()) &&
+                    lastAutoAdvanceToken != progress.token
+                if (shouldAutoAdvance) {
+                    lastAutoAdvanceToken = progress.token
                     mutableState.update {
                         it.copy(
                             episodePosition = nextIdx,
                             resumePositionMs = 0L,
-                            playbackStatus = "第 ${progress.episodeIndex} 集已播完，点击可继续第 ${nextEp.index} 集",
+                            preparing = false,
+                            playbackError = null,
+                            playbackStatus = "即将自动连播第 ${nextEp.index} 集",
                         )
                     }
+                    return ExternalAutoAdvanceTarget(detail, nextIdx)
+                }
+                if (current.playerOpen) {
+                    playEpisode(nextIdx, resumeOverrideMs = 0L, playWhenReady = false)
+                } else {
+                    val doneLabel = detail.episodes[lastBatchIdx].index
+                    mutableState.update {
+                        it.copy(
+                            episodePosition = nextIdx,
+                            resumePositionMs = 0L,
+                            playbackStatus = "第 $doneLabel 集已播完，点击可继续第 ${nextEp.index} 集",
+                        )
+                    }
+                }
+            } else {
+                val endIdx = lastBatchIdx.coerceAtLeast(0).coerceAtMost(detail.episodes.lastIndex)
+                val endEp = detail.episodes[endIdx]
+                if (current.playerOpen &&
+                    (current.video?.episodeId != endEp.id ||
+                        (current.video?.session != null && !ExternalMediaProxyServer.isHostingSession(current.video.session)))
+                ) {
+                    playEpisode(endIdx, resumeOverrideMs = progress.positionMs, playWhenReady = false)
                 } else {
                     mutableState.update {
                         it.copy(
-                            episodePosition = idx,
+                            episodePosition = endIdx,
                             resumePositionMs = resumePos,
+                            playbackStatus = "已播完最后一集",
                         )
                     }
                 }
             }
+            return null
         }
+
+        if (activeIdx >= 0) {
+            val targetIdx = if (progress.completed && activeIdx < detail.episodes.lastIndex) activeIdx + 1 else activeIdx
+            val targetPos = if (progress.completed && activeIdx < detail.episodes.lastIndex) 0L else resumePos
+            val targetEp = detail.episodes[targetIdx]
+            if (current.playerOpen) {
+                val existing = current.video
+                val stale = existing == null ||
+                    existing.episodeId != targetEp.id ||
+                    (existing.session != null && !ExternalMediaProxyServer.isHostingSession(existing.session))
+                if (stale) {
+                    playEpisode(targetIdx, resumeOverrideMs = targetPos, playWhenReady = false)
+                } else {
+                    mutableState.update {
+                        it.copy(
+                            episodePosition = targetIdx,
+                            resumePositionMs = targetPos,
+                            preparing = false,
+                            playbackError = null,
+                        )
+                    }
+                }
+            } else {
+                mutableState.update {
+                    it.copy(
+                        episodePosition = targetIdx,
+                        resumePositionMs = targetPos,
+                    )
+                }
+            }
+        }
+        return null
     }
 
     fun nextEpisode() {

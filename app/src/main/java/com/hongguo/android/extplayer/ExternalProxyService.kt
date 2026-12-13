@@ -19,8 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Keeps the loopback HTTP Range decrypting proxy alive in foreground-service memory
- * while Quest 3 / external VR theater sessions occupy the display.
+ * Keeps the loopback HTTP Range / virtual HLS decrypting proxy alive in foreground-service
+ * memory while Quest 3 / external VR theater sessions occupy the display.
  */
 class ExternalProxyService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -37,8 +37,8 @@ class ExternalProxyService : Service() {
             ACTION_START, null -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "红果短剧" }
                 val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE).orEmpty().ifBlank { "正在为外部播放器提供本地流" }
-                ensureChannel()
-                val notification = buildNotification(title, subtitle)
+                ensureChannel(this)
+                val notification = buildNotification(this, title, subtitle)
                 val started = try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
@@ -76,60 +76,6 @@ class ExternalProxyService : Service() {
         }
     }
 
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "外播本地流服务",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "外播期间保持本地媒体代理与弹幕转发服务运行"
-            setShowBadge(false)
-        }
-        manager.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(title: String, subtitle: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val openPending = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stopIntent = Intent(this, ExternalProxyService::class.java).setAction(ACTION_STOP)
-        val stopPending = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        val stopAction = Notification.Action.Builder(
-            Icon.createWithResource(this, android.R.drawable.ic_media_pause),
-            "停止外播服务",
-            stopPending,
-        ).build()
-        return builder
-            .setSmallIcon(R.drawable.ic_logo)
-            .setContentTitle("红果外播中 · $title")
-            .setContentText(subtitle)
-            .setContentIntent(openPending)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .addAction(stopAction)
-            .build()
-    }
-
     companion object {
         private const val CHANNEL_ID = "hongguo_ext_proxy"
         private const val NOTIFICATION_ID = 4102
@@ -140,6 +86,60 @@ class ExternalProxyService : Service() {
 
         private val mutableRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = mutableRunning.asStateFlow()
+
+        private fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "外播本地流服务",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "外播期间保持本地媒体代理与弹幕转发服务运行"
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        private fun buildNotification(context: Context, title: String, subtitle: String): Notification {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPending = PendingIntent.getActivity(
+                context,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val stopIntent = Intent(context, ExternalProxyService::class.java).setAction(ACTION_STOP)
+            val stopPending = PendingIntent.getService(
+                context,
+                1,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+            val stopAction = Notification.Action.Builder(
+                Icon.createWithResource(context, android.R.drawable.ic_media_pause),
+                "停止外播服务",
+                stopPending,
+            ).build()
+            return builder
+                .setSmallIcon(R.drawable.ic_logo)
+                .setContentTitle("红果外播中 · $title")
+                .setContentText(subtitle)
+                .setContentIntent(openPending)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .addAction(stopAction)
+                .build()
+        }
 
         fun start(context: Context, title: String, subtitle: String) {
             val app = context.applicationContext
@@ -154,6 +154,16 @@ class ExternalProxyService : Service() {
                 } else {
                     app.startService(intent)
                 }
+            }
+        }
+
+        fun updateSubtitle(context: Context, title: String, subtitle: String) {
+            if (!mutableRunning.value) return
+            val app = context.applicationContext
+            runCatching {
+                ensureChannel(app)
+                val manager = app.getSystemService(NotificationManager::class.java) ?: return
+                manager.notify(NOTIFICATION_ID, buildNotification(app, title, subtitle))
             }
         }
 

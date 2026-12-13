@@ -3,10 +3,12 @@ package com.hongguo.android.extplayer
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,20 +65,28 @@ import com.hongguo.android.Cream
 import com.hongguo.android.DramaCard
 import com.hongguo.android.DramaDetail
 import com.hongguo.android.Episode
+import com.hongguo.android.HongguoUiState
 import com.hongguo.android.HongguoViewModel
 import com.hongguo.android.Ink
 import com.hongguo.android.Line
 import com.hongguo.android.Muted
 import com.hongguo.android.OnOrange
 import com.hongguo.android.Orange
+import com.hongguo.android.PlaybackQualities
 import com.hongguo.android.PreparedVideo
 import com.hongguo.android.SoftOrange
 import com.hongguo.android.StatusOk
+import com.hongguo.android.playbackQualityLabel
 import com.hongguo.android.preparationLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 internal data class ExternalPreparedEpisode(
     val card: DramaCard,
@@ -86,6 +96,14 @@ internal data class ExternalPreparedEpisode(
     val video: PreparedVideo,
     val resumePositionMs: Long,
     val historyOwner: String?,
+    val danmakuFuture: CompletableFuture<DanmakuFetchResult>? = null,
+    val contentDanmakuUri: Uri? = null,
+    val danmakuCount: Int = -1,
+)
+
+internal data class ExternalAutoAdvanceTarget(
+    val detail: DramaDetail,
+    val episodePosition: Int,
 )
 
 internal data class ExternalPickerContext(
@@ -114,16 +132,25 @@ internal class ExternalPlayerHost(
         private set
     var preparingEpisode by mutableStateOf<Episode?>(null)
         private set
+    var preparingBatchLabel by mutableStateOf("")
+        private set
     var preparingStage by mutableStateOf("")
         private set
     var configVersion by mutableIntStateOf(0)
         private set
+    var pendingAutoAdvance by mutableStateOf<ExternalAutoAdvanceTarget?>(null)
+        private set
+    var proxyDiagnostics by mutableStateOf(ExternalMediaProxyServer.diagnostics)
+        private set
+
+    val modelState: StateFlow<HongguoUiState> get() = model.state
 
     private var preparingJob: Job? = null
 
     fun refresh() {
         config = ExternalPlayerPrefs.readConfig(context)
         options = ExternalPlayerPrefs.choicesForDialog(context)
+        proxyDiagnostics = ExternalMediaProxyServer.diagnostics
         configVersion++
     }
 
@@ -139,7 +166,8 @@ internal class ExternalPlayerHost(
         } else {
             "自动外播已关闭"
         }
-        return "$autoText · ${ExternalPlayerPrefs.targetDisplayLabel(context, current)}"
+        val batchText = ExternalPlayerPrefs.batchSizeLabel(current.batchSize)
+        return "$autoText · ${ExternalPlayerPrefs.targetDisplayLabel(context, current)} · $batchText"
     }
 
     fun openPicker(
@@ -177,6 +205,25 @@ internal class ExternalPlayerHost(
         refresh()
     }
 
+    fun setBatchSize(size: Int) {
+        ExternalPlayerPrefs.setBatchSize(context, size)
+        refresh()
+    }
+
+    fun setAutoNextBatch(enabled: Boolean) {
+        ExternalPlayerPrefs.setAutoNextBatch(context, enabled)
+        refresh()
+    }
+
+    fun setDanmakuMode(mode: String) {
+        ExternalPlayerPrefs.setDanmakuMode(context, mode)
+        refresh()
+    }
+
+    fun setPreferredQuality(quality: String) {
+        model.setDefaultPlaybackQuality(quality)
+    }
+
     fun selectOption(option: ExternalPlayerOption) {
         if (!option.installed) {
             showMessage("未安装 ${option.label}")
@@ -189,14 +236,36 @@ internal class ExternalPlayerHost(
     fun stopProxyService() {
         ExternalMediaProxyServer.stop()
         ExternalProxyService.stop(context)
+        refresh()
         showMessage("已停止外播本地代理服务")
+    }
+
+    fun scheduleAutoNext(target: ExternalAutoAdvanceTarget) {
+        pendingAutoAdvance = target
+    }
+
+    fun consumeAutoNextIfResumed(isResumed: Boolean) {
+        if (!isResumed) return
+        val target = pendingAutoAdvance ?: return
+        pendingAutoAdvance = null
+        prepareAndLaunch(target.detail, target.episodePosition)
     }
 
     fun cancelPreparing() {
         preparingJob?.cancel()
         preparingJob = null
         preparingEpisode = null
+        preparingBatchLabel = ""
         preparingStage = ""
+        model.syncInternalPlayerIfMismatched()
+    }
+
+    private fun batchRangeLabel(detail: DramaDetail, index: Int): String {
+        val slice = ExternalPlayerLauncher.computeBatchSlice(detail.episodes, index, config.batchSize)
+        return when {
+            slice.size > 1 -> "第 ${slice.first().index}–${slice.last().index} 集"
+            else -> "第 ${detail.episodes[index].index} 集"
+        }
     }
 
     fun prepareAndLaunch(
@@ -205,10 +274,12 @@ internal class ExternalPlayerHost(
         targetOverride: String? = null,
         forceChooser: Boolean = false,
     ) {
+        refresh()
         val index = episodePosition.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
         val episode = detail.episodes.getOrNull(index) ?: return
         preparingJob?.cancel()
         preparingEpisode = episode
+        preparingBatchLabel = batchRangeLabel(detail, index)
         preparingStage = "resolving"
         preparingJob = scope.launch {
             try {
@@ -216,15 +287,19 @@ internal class ExternalPlayerHost(
                     preparingStage = stage
                 }
                 preparingEpisode = null
+                preparingBatchLabel = ""
                 preparingStage = ""
                 launchInternal(prepared, targetOverride = targetOverride, forceChooser = forceChooser)
             } catch (cancelled: CancellationException) {
                 preparingEpisode = null
+                preparingBatchLabel = ""
                 preparingStage = ""
                 throw cancelled
             } catch (failure: Exception) {
                 preparingEpisode = null
+                preparingBatchLabel = ""
                 preparingStage = ""
+                model.syncInternalPlayerIfMismatched()
                 showMessage(model.readableExternalError(failure))
             }
         }
@@ -239,10 +314,70 @@ internal class ExternalPlayerHost(
         forceChooser: Boolean = false,
         onBeforeLaunch: (() -> Unit)? = null,
     ) {
+        refresh()
         val index = episodePosition.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
         val episode = detail.episodes.getOrNull(index) ?: return
         onBeforeLaunch?.invoke()
+        val cfg = config
+        val batchSlice = ExternalPlayerLauncher.computeBatchSlice(detail.episodes, index, cfg.batchSize)
         val card = DramaCard(detail.id, detail.title, detail.cover, detail.episodes.size, detail.summary)
+
+        val danmakuFuture: CompletableFuture<DanmakuFetchResult>? = if (cfg.passDanmaku) {
+            val specs = ExternalPlayerLauncher.buildDanmakuSpecs(
+                batchSlice,
+                batchSlice.map { it.durationMs.takeIf { d -> d > 0L } ?: 90_000L },
+            )
+            CompletableFuture<DanmakuFetchResult>().also { fut ->
+                scope.launch(Dispatchers.IO) {
+                    val result = runCatching { HongguoDanmakuXml.fetchBatch(detail.id, specs) }
+                        .getOrElse { DanmakuFetchResult(HongguoDanmakuXml.emptyXml(), count = 0, succeeded = false) }
+                    fut.complete(result)
+                }
+            }
+        } else null
+
+        if (cfg.passDanmaku && cfg.danmakuMode == ExternalPlayerPrefs.DANMAKU_MODE_CONTENT && danmakuFuture != null) {
+            preparingJob?.cancel()
+            preparingEpisode = episode
+            preparingBatchLabel = batchRangeLabel(detail, index)
+            preparingStage = "processing"
+            preparingJob = scope.launch {
+                try {
+                    val dmRes = withContext(Dispatchers.IO) {
+                        runCatching { danmakuFuture.get(1_600L, TimeUnit.MILLISECONDS) }.getOrNull()
+                    }
+                    val contentUri = if (dmRes != null && dmRes.succeeded) {
+                        val tempToken = "dm_${detail.id}_${episode.index}_${System.currentTimeMillis()}"
+                        withContext(Dispatchers.IO) {
+                            ExternalDanmakuFileProvider.writeAndBuildUri(context, tempToken, dmRes.xml)
+                        }
+                    } else null
+                    preparingEpisode = null
+                    preparingBatchLabel = ""
+                    preparingStage = ""
+                    val prepared = ExternalPreparedEpisode(
+                        card = card,
+                        detail = detail,
+                        episode = episode,
+                        episodePosition = index,
+                        video = preparedVideo,
+                        resumePositionMs = positionMs.coerceAtLeast(0L),
+                        historyOwner = model.currentHistoryOwnerId(),
+                        danmakuFuture = danmakuFuture,
+                        contentDanmakuUri = contentUri,
+                        danmakuCount = dmRes?.count ?: -1,
+                    )
+                    launchInternal(prepared, targetOverride = targetOverride, forceChooser = forceChooser)
+                } catch (cancelled: CancellationException) {
+                    preparingEpisode = null
+                    preparingBatchLabel = ""
+                    preparingStage = ""
+                    throw cancelled
+                }
+            }
+            return
+        }
+
         val prepared = ExternalPreparedEpisode(
             card = card,
             detail = detail,
@@ -251,6 +386,7 @@ internal class ExternalPlayerHost(
             video = preparedVideo,
             resumePositionMs = positionMs.coerceAtLeast(0L),
             historyOwner = model.currentHistoryOwnerId(),
+            danmakuFuture = danmakuFuture,
         )
         launchInternal(prepared, targetOverride = targetOverride, forceChooser = forceChooser)
     }
@@ -290,21 +426,29 @@ internal class ExternalPlayerHost(
         targetOverride: String?,
         forceChooser: Boolean,
     ) {
-        val outcome = ExternalPlayerLauncher.launchPreparedVideo(
+        val outcome = ExternalPlayerLauncher.launchPreparedBatch(
             context = context,
             card = prepared.card,
             detail = prepared.detail,
-            episode = prepared.episode,
-            preparedVideo = prepared.video,
+            startPosition = prepared.episodePosition,
+            initialEpisode = prepared.episode,
+            initialVideo = prepared.video,
             positionMs = prepared.resumePositionMs,
             historyOwner = prepared.historyOwner,
+            episodeOpener = { _, ep -> model.openExternalEpisodeSource(prepared.detail, ep) },
+            danmakuFuture = prepared.danmakuFuture,
+            prefetchedContentDanmakuUri = prepared.contentDanmakuUri,
+            prefetchedDanmakuCount = prepared.danmakuCount,
             targetOverride = targetOverride,
             forceChooser = forceChooser,
             launchWithResult = launchWithResult,
         )
         if (outcome.ok) {
             model.onExternalPlaybackLaunched(prepared)
+            refresh()
         } else {
+            model.syncInternalPlayerIfMismatched()
+            refresh()
             showMessage(outcome.errorMessage ?: "无法启动外部播放器")
         }
     }
@@ -321,6 +465,7 @@ internal fun ExternalPlayerOverlays(host: ExternalPlayerHost) {
     if (loadingEpisode != null) {
         ExternalPreparingDialog(
             episode = loadingEpisode,
+            batchLabel = host.preparingBatchLabel,
             stage = host.preparingStage,
             onCancel = host::cancelPreparing,
         )
@@ -331,9 +476,14 @@ internal fun ExternalPlayerOverlays(host: ExternalPlayerHost) {
 private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
     val config = host.config
     val options = host.options
+    val uiState by host.modelState.collectAsStateWithLifecycle()
     val proxyRunning by ExternalProxyService.isRunning.collectAsStateWithLifecycle()
+    val diag = host.proxyDiagnostics
     val pickerContext = host.pickerContext
-    val episode = pickerContext?.detail?.episodes?.getOrNull(pickerContext.episodePosition)
+    val detail = pickerContext?.detail
+    val episode = if (pickerContext != null && detail != null) {
+        detail.episodes.getOrNull(pickerContext.episodePosition)
+    } else null
 
     Dialog(
         onDismissRequest = host::dismissPicker,
@@ -345,7 +495,7 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
             border = BorderStroke(1.dp, Line),
             modifier = Modifier
                 .padding(16.dp)
-                .widthIn(max = 460.dp)
+                .widthIn(max = 480.dp)
                 .fillMaxWidth()
                 .testTag("ext_player_dialog"),
         ) {
@@ -361,7 +511,7 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("选择播放器", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("选择播放器与外播设置", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         Text(
                             text = host.summary(),
                             color = Muted,
@@ -382,6 +532,7 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                     }
                 }
 
+                // Switches card
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Canvas,
@@ -410,6 +561,25 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable { host.setAutoNextBatch(!config.autoNextBatch) }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("播完自动续播下一批", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text("外播返回后若本批已看完，自动拉起后续剧集继续播放", color = Muted, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = config.autoNextBatch,
+                                onCheckedChange = host::setAutoNextBatch,
+                                colors = SwitchDefaults.colors(checkedThumbColor = OnOrange, checkedTrackColor = Orange),
+                            )
+                        }
+                        HorizontalDivider(color = Line.copy(alpha = 0.6f), modifier = Modifier.padding(horizontal = 14.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
                                 .clickable { host.setPassDanmaku(!config.passDanmaku) }
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -417,7 +587,7 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text("外播时传递弹幕", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                Text("通过本地代理提供弹幕 XML，供 AoLei Pro 等播放器加载", color = Muted, fontSize = 11.sp)
+                                Text("自动抓取剧集弹幕并转换为 B 站 XML 供外播器加载", color = Muted, fontSize = 11.sp)
                             }
                             Switch(
                                 checked = config.passDanmaku,
@@ -425,7 +595,135 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                                 colors = SwitchDefaults.colors(checkedThumbColor = OnOrange, checkedTrackColor = Orange),
                             )
                         }
+                        if (config.passDanmaku) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("弹幕通道", color = Muted, fontSize = 12.sp)
+                                listOf(
+                                    ExternalPlayerPrefs.DANMAKU_MODE_HTTP to "本地 HTTP",
+                                    ExternalPlayerPrefs.DANMAKU_MODE_CONTENT to "文件 URI",
+                                ).forEach { (mode, label) ->
+                                    val selected = config.danmakuMode == mode
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (selected) SoftOrange else CardSurface)
+                                            .border(1.dp, if (selected) AccentBorder else Line, RoundedCornerShape(10.dp))
+                                            .clickable { host.setDanmakuMode(mode) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (selected) Orange else Ink,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+
+                // Batch stitching selector
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Canvas,
+                    border = BorderStroke(1.dp, Line),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("连播拼集模式（虚拟 HLS）", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ExternalPlayerPrefs.BATCH_OPTIONS.forEach { size ->
+                                val selected = config.batchSize == size
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) SoftOrange else CardSurface)
+                                        .border(1.dp, if (selected) AccentBorder else Line, RoundedCornerShape(12.dp))
+                                        .clickable { host.setBatchSize(size) }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = ExternalPlayerPrefs.batchChipLabel(size),
+                                        color = if (selected) Orange else Ink,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "单集直出 MP4；选多集将按需边解密边无损转为虚拟 HLS 连播，换集不重载播放器。",
+                            color = Muted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+
+                // Resolution selector
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Canvas,
+                    border = BorderStroke(1.dp, Line),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("外播默认分辨率", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf("", "1080p", "720p", "480p").filter { it in PlaybackQualities }.forEach { quality ->
+                                val selected = uiState.playbackQuality == quality
+                                val label = if (quality.isEmpty()) "最高(自动)" else playbackQualityLabel(quality)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) SoftOrange else CardSurface)
+                                        .border(1.dp, if (selected) AccentBorder else Line, RoundedCornerShape(12.dp))
+                                        .clickable { host.setPreferredQuality(quality) }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) Orange else Ink,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "「最高(自动)」默认选取设备硬解支持的最高分辨率（如 1080p），标题中会标注实际清晰度。",
+                            color = Muted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+
+                if (diag.modeLabel.isNotEmpty() || diag.danmakuCount >= 0 || diag.danmakuRequests > 0) {
+                    val qText = diag.qualityLabel.ifBlank { "默认最高" }
+                    val dmCountText = if (diag.danmakuCount >= 0) "${diag.danmakuCount} 条" else "待请求"
+                    val dmModeText = if (diag.danmakuMode == ExternalPlayerPrefs.DANMAKU_MODE_CONTENT) "文件URI" else "HTTP"
+                    Text(
+                        text = "上次外播状态：$qText · ${diag.modeLabel} · 弹幕($dmModeText) $dmCountText · 播放器拉取 ${diag.danmakuRequests} 次",
+                        color = Muted,
+                        fontSize = 11.sp,
+                    )
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -493,7 +791,17 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (episode != null) {
+                    if (detail != null && episode != null) {
+                        val slice = ExternalPlayerLauncher.computeBatchSlice(
+                            detail.episodes,
+                            pickerContext.episodePosition,
+                            config.batchSize,
+                        )
+                        val launchText = if (slice.size > 1) {
+                            "立即外播 第 ${slice.first().index}–${slice.last().index} 集"
+                        } else {
+                            "立即外播 第 ${episode.index} 集"
+                        }
                         Button(
                             onClick = host::launchNowFromPicker,
                             colors = ButtonDefaults.buttonColors(containerColor = Orange, contentColor = OnOrange),
@@ -502,7 +810,7 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
                         ) {
                             Icon(AppIcons.PlayFilled, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("立即外播 第 ${episode.index} 集", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Text(launchText, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     } else {
                         Spacer(Modifier.weight(1f))
@@ -522,9 +830,11 @@ private fun ExternalPlayerDialog(host: ExternalPlayerHost) {
 @Composable
 private fun ExternalPreparingDialog(
     episode: Episode,
+    batchLabel: String,
     stage: String,
     onCancel: () -> Unit,
 ) {
+    val label = batchLabel.ifBlank { "第 ${episode.index} 集" }
     Dialog(
         onDismissRequest = onCancel,
         properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
@@ -546,7 +856,7 @@ private fun ExternalPreparingDialog(
                 ) {
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.4.dp, color = Orange)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("正在准备第 ${episode.index} 集外播", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        Text("正在准备${label}外播", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         Text(preparationLabel(stage), color = Muted, fontSize = 12.sp)
                     }
                 }

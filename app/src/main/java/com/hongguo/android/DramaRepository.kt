@@ -37,7 +37,19 @@ data class DramaCard(
     val commentCount: Long = 0,
 )
 
-data class Episode(val id: String, val index: Int, val title: String, val commentCount: Long = 0)
+data class Episode(
+    val id: String,
+    val index: Int,
+    val title: String,
+    val commentCount: Long = 0,
+    val durationMs: Long = 0L,
+)
+
+internal fun normalizeEpisodeDurationMs(raw: Long): Long = when {
+    raw <= 0L -> 0L
+    raw > 3_600L -> raw
+    else -> raw * 1_000L
+}
 
 /** Compact count formatter for vertical action rails (e.g. 856, 5.9万, 1.2亿); falls back to [fallback] when unavailable. */
 internal fun formatRailCount(count: Long, fallback: String): String {
@@ -195,6 +207,7 @@ class DramaRepository {
                 index = Json.optInt(item["index"], 0),
                 title = Json.optStr(item["title"], ""),
                 commentCount = Json.optLong(item["comment_count"], 0L),
+                durationMs = normalizeEpisodeDurationMs(Json.optLong(item["duration"], 0L)),
             )
         }.sortedBy { it.index }
         if (episodes.isEmpty()) throw IOException("EMPTY_EPISODES")

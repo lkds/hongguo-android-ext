@@ -52,6 +52,15 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/update_paths" />
         </provider>
+        <provider
+            android:name=".extplayer.ExternalDanmakuFileProvider"
+            android:authorities="${applicationId}.extfileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/ext_file_paths" />
+        </provider>
         <activity
             android:name=".OfficialLoginActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"

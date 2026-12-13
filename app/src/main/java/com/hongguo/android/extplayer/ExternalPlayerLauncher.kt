@@ -2,6 +2,7 @@
 package com.hongguo.android.extplayer
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,6 +14,7 @@ import com.hongguo.android.DramaCard
 import com.hongguo.android.DramaDetail
 import com.hongguo.android.Episode
 import com.hongguo.android.PreparedVideo
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class LaunchSpec(
@@ -43,6 +45,54 @@ data class ExternalLaunchOutcome(
 )
 
 internal object ExternalPlayerLauncher {
+    internal fun computeBatchSlice(
+        episodes: List<Episode>,
+        startPosition: Int,
+        configuredBatchSize: Int,
+    ): List<Episode> {
+        if (episodes.isEmpty()) return emptyList()
+        val safeStart = startPosition.coerceIn(0, episodes.lastIndex)
+        val count = when (configuredBatchSize) {
+            ExternalPlayerPrefs.BATCH_ALL -> ExternalPlayerPrefs.MAX_BATCH_EPISODES
+            in 1..ExternalPlayerPrefs.MAX_BATCH_EPISODES -> configuredBatchSize
+            else -> ExternalPlayerPrefs.DEFAULT_BATCH_SIZE
+        }
+        val endExclusive = minOf(episodes.size, safeStart + count)
+        return episodes.subList(safeStart, endExclusive)
+    }
+
+    internal fun formatExternalTitle(
+        dramaTitle: String,
+        episodes: List<Episode>,
+        qualityLabel: String = "",
+    ): String {
+        val cleanTitle = dramaTitle.trim().ifBlank { "红果短剧" }
+        val epRange = when {
+            episodes.isEmpty() -> ""
+            episodes.size == 1 -> "第${episodes.first().index}集"
+            else -> "第${episodes.first().index}-${episodes.last().index}集"
+        }
+        val base = if (epRange.isNotEmpty()) "$cleanTitle $epRange" else cleanTitle
+        val q = qualityLabel.trim()
+        return if (q.isNotEmpty()) "$base [$q]" else base
+    }
+
+    internal fun buildDanmakuSpecs(
+        episodes: List<Episode>,
+        declaredDurationsMs: List<Long>,
+    ): List<DanmakuEpisodeSpec> {
+        val out = ArrayList<DanmakuEpisodeSpec>(episodes.size)
+        var offsetMs = 0L
+        episodes.forEachIndexed { idx, ep ->
+            val dur = declaredDurationsMs.getOrNull(idx)?.takeIf { it > 0L }
+                ?: ep.durationMs.takeIf { it > 0L }
+                ?: 90_000L
+            out.add(DanmakuEpisodeSpec(episodeId = ep.id, durationMs = dur, offsetInBatchMs = offsetMs))
+            offsetMs += dur
+        }
+        return out
+    }
+
     internal fun buildLaunchSpec(
         packageName: String,
         videoUrl: String,
@@ -181,6 +231,10 @@ internal object ExternalPlayerLauncher {
             return LaunchIntentResult(null, spec.targetPackage, spec.errorMessage)
         }
 
+        val dmUri = spec.danmakuUrl?.let { raw ->
+            if (raw.startsWith("content://", ignoreCase = true)) Uri.parse(raw) else null
+        }
+
         val baseIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(Uri.parse(spec.videoUrl), spec.mimeType)
             if (spec.title.isNotBlank()) {
@@ -196,10 +250,18 @@ internal object ExternalPlayerLauncher {
             if (!spec.danmakuUrl.isNullOrBlank()) {
                 putExtra("danmaku_uri", spec.danmakuUrl)
             }
+            if (dmUri != null) {
+                clipData = ClipData.newRawUri("danmaku", dmUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
 
         if (spec.useChooser) {
             val chooser = Intent.createChooser(baseIntent, "选择外部播放器").apply {
+                if (dmUri != null) {
+                    clipData = ClipData.newRawUri("danmaku", dmUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
                 if (spec.excludeAoLeiStd) {
                     putExtra(
                         Intent.EXTRA_EXCLUDE_COMPONENTS,
@@ -248,6 +310,45 @@ internal object ExternalPlayerLauncher {
         forceChooser: Boolean = false,
         launchWithResult: ((Intent) -> Unit)? = null,
     ): ExternalLaunchOutcome {
+        val epPos = detail.episodes.indexOfFirst { it.id == episode.id }.takeIf { it >= 0 } ?: 0
+        return launchPreparedBatch(
+            context = context,
+            card = card,
+            detail = detail,
+            startPosition = epPos,
+            initialEpisode = episode,
+            initialVideo = preparedVideo,
+            positionMs = positionMs,
+            historyOwner = historyOwner,
+            episodeOpener = { _, ep ->
+                throw IllegalStateException("Episode ${ep.index} opener not configured")
+            },
+            danmakuFuture = null,
+            prefetchedContentDanmakuUri = null,
+            prefetchedDanmakuCount = -1,
+            targetOverride = targetOverride,
+            forceChooser = forceChooser,
+            launchWithResult = launchWithResult,
+        )
+    }
+
+    fun launchPreparedBatch(
+        context: Context,
+        card: DramaCard,
+        detail: DramaDetail,
+        startPosition: Int,
+        initialEpisode: Episode,
+        initialVideo: PreparedVideo,
+        positionMs: Long,
+        historyOwner: String?,
+        episodeOpener: (Int, Episode) -> SeekableMediaSource,
+        danmakuFuture: CompletableFuture<DanmakuFetchResult>? = null,
+        prefetchedContentDanmakuUri: Uri? = null,
+        prefetchedDanmakuCount: Int = -1,
+        targetOverride: String? = null,
+        forceChooser: Boolean = false,
+        launchWithResult: ((Intent) -> Unit)? = null,
+    ): ExternalLaunchOutcome {
         val cfg = ExternalPlayerPrefs.readConfig(context)
         val selectedTarget = targetOverride ?: cfg.targetPackage
         if (selectedTarget == ExternalPlayerPrefs.TARGET_INTERNAL && !forceChooser) {
@@ -257,21 +358,92 @@ internal object ExternalPlayerLauncher {
             return ExternalLaunchOutcome(ok = false, errorMessage = "仅支持跳转 AoLei 播放器 Pro，不支持普通版")
         }
 
-        val danmakuProvider: (() -> String)? = if (cfg.passDanmaku) {
-            { HongguoDanmakuXml.fetchXml(detail.id, episode.id) }
-        } else {
-            null
-        }
-        val hosted = try {
-            ExternalMediaProxyServer.host(context, preparedVideo, danmakuProvider = danmakuProvider)
+        val batchEpisodes = computeBatchSlice(detail.episodes, startPosition, cfg.batchSize)
+            .takeIf { it.isNotEmpty() && it.first().id == initialEpisode.id }
+            ?: listOf(initialEpisode)
+        val isPlaylist = batchEpisodes.size > 1
+        val qualityLabel = initialVideo.qualityLabel.trim()
+
+        val initialSource = try {
+            ExternalMediaProxyServer.createSource(context, initialVideo)
         } catch (ex: Throwable) {
+            return ExternalLaunchOutcome(ok = false, errorMessage = "读取媒体源失败：${ex.message ?: "未知错误"}")
+        }
+
+        val firstActualDuration = Mp4IndexParser.extractDurationMs(initialSource)
+        val initialDurations = batchEpisodes.mapIndexed { idx, ep ->
+            if (idx == 0 && firstActualDuration > 0L) firstActualDuration
+            else ep.durationMs.takeIf { it > 0L } ?: 90_000L
+        }
+
+        val danmakuSpecs = buildDanmakuSpecs(batchEpisodes, initialDurations)
+        val danmakuProvider: (() -> DanmakuFetchResult)? = if (cfg.passDanmaku) {
+            { HongguoDanmakuXml.fetchBatch(detail.id, danmakuSpecs) }
+        } else null
+
+        val sessionTokenRef = arrayOfNulls<String>(1)
+        val hosted = try {
+            if (isPlaylist) {
+                val entries = batchEpisodes.mapIndexed { idx, ep ->
+                    PlaylistEpisodeEntry(
+                        episode = ep,
+                        declaredDurationMs = initialDurations[idx],
+                        initialSource = if (idx == 0) initialSource else null,
+                    )
+                }
+                ExternalMediaProxyServer.hostPlaylist(
+                    context = context,
+                    episodes = entries,
+                    episodeOpener = episodeOpener,
+                    onEpisodeDurationResolved = { idx, actualMs ->
+                        val tok = sessionTokenRef[0] ?: return@hostPlaylist
+                        ExternalPlaybackSession.updateBatchEpisodeDuration(context, tok, idx, actualMs)
+                    },
+                    onEpisodeStarted = { _, ep ->
+                        val suffix = if (qualityLabel.isNotEmpty()) " · $qualityLabel" else ""
+                        ExternalProxyService.updateSubtitle(
+                            context,
+                            detail.title,
+                            "第 ${ep.index} 集（${batchEpisodes.size}集连播）$suffix",
+                        )
+                    },
+                    danmakuProvider = danmakuProvider,
+                    danmakuFuture = danmakuFuture,
+                    qualityLabel = qualityLabel,
+                    danmakuMode = cfg.danmakuMode,
+                )
+            } else {
+                ExternalMediaProxyServer.host(
+                    context = context,
+                    video = initialVideo,
+                    danmakuProvider = danmakuProvider,
+                    danmakuFuture = danmakuFuture,
+                    qualityLabel = qualityLabel,
+                    danmakuMode = cfg.danmakuMode,
+                    source = initialSource,
+                )
+            }
+        } catch (ex: Throwable) {
+            runCatching { initialSource.close() }
             return ExternalLaunchOutcome(
                 ok = false,
                 errorMessage = "启动本地代理失败：${ex.message ?: "未知错误"}",
             )
         }
+        sessionTokenRef[0] = hosted.token
 
-        val fullTitle = "${detail.title} 第${episode.index}集"
+        val effectiveDanmakuUrl = when {
+            !cfg.passDanmaku -> null
+            cfg.danmakuMode == ExternalPlayerPrefs.DANMAKU_MODE_CONTENT && prefetchedContentDanmakuUri != null -> {
+                if (prefetchedDanmakuCount >= 0) {
+                    ExternalMediaProxyServer.recordDanmakuPrepared(prefetchedDanmakuCount, cfg.danmakuMode)
+                }
+                prefetchedContentDanmakuUri.toString()
+            }
+            else -> hosted.danmakuUrl
+        }
+
+        val fullTitle = formatExternalTitle(detail.title, batchEpisodes, qualityLabel)
         val resolved = buildLaunchIntent(
             packageName = context.packageName,
             pm = context.packageManager,
@@ -279,33 +451,67 @@ internal object ExternalPlayerLauncher {
             title = fullTitle,
             positionMs = positionMs,
             sessionToken = hosted.token,
-            danmakuUrl = hosted.danmakuUrl,
+            danmakuUrl = effectiveDanmakuUrl,
             targetPackage = selectedTarget,
             forceChooser = forceChooser,
         )
         val launchIntent = resolved.intent
         if (launchIntent == null) {
+            ExternalMediaProxyServer.stop()
             return ExternalLaunchOutcome(
                 ok = false,
                 errorMessage = resolved.errorMessage ?: "无法创建外播请求",
             )
         }
 
+        if (prefetchedContentDanmakuUri != null &&
+            effectiveDanmakuUrl == prefetchedContentDanmakuUri.toString()
+        ) {
+            val grantTarget = launchIntent.component?.packageName
+                ?: launchIntent.`package`
+                ?: resolved.targetPackage.takeIf { it.isNotBlank() }
+            if (!grantTarget.isNullOrBlank()) {
+                runCatching {
+                    context.grantUriPermission(
+                        grantTarget,
+                        prefetchedContentDanmakuUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+        }
+
+        val sessionBatch = batchEpisodes.mapIndexed { idx, ep ->
+            ExternalBatchEpisode(
+                episodeId = ep.id,
+                episodeIndex = ep.index,
+                declaredDurationMs = initialDurations[idx],
+                actualDurationMs = if (idx == 0 && firstActualDuration > 0L) firstActualDuration else 0L,
+            )
+        }
         val session = ExternalSessionRecord(
             token = hosted.token,
             seriesId = detail.id,
-            episodeId = episode.id,
-            episodeIndex = episode.index,
+            episodeId = initialEpisode.id,
+            episodeIndex = initialEpisode.index,
             dramaTitle = detail.title,
             dramaCover = detail.cover.ifBlank { card.cover },
             episodeCount = detail.episodes.size.coerceAtLeast(card.episodeCount),
             summary = detail.summary.ifBlank { card.summary },
             historyOwner = historyOwner,
             startedAtMs = System.currentTimeMillis(),
+            batchEpisodes = sessionBatch,
         )
         ExternalPlaybackSession.saveSession(context, session)
         BackgroundPlaybackService.stop()
-        ExternalProxyService.start(context, detail.title, "第 ${episode.index} 集")
+
+        val epRangeSub = if (batchEpisodes.size > 1) {
+            "第 ${batchEpisodes.first().index}–${batchEpisodes.last().index} 集连播"
+        } else {
+            "第 ${initialEpisode.index} 集"
+        }
+        val qualSub = if (qualityLabel.isNotEmpty()) " · $qualityLabel" else ""
+        ExternalProxyService.start(context, detail.title, "$epRangeSub$qualSub")
 
         val launched = AtomicBoolean(false)
         return try {
@@ -323,15 +529,18 @@ internal object ExternalPlayerLauncher {
             ExternalLaunchOutcome(ok = true, targetLabel = label)
         } catch (_: ActivityNotFoundException) {
             ExternalPlaybackSession.clearSessionIfTokenMatches(context, hosted.token)
+            ExternalMediaProxyServer.stop()
             ExternalProxyService.stop(context)
             ExternalLaunchOutcome(ok = false, errorMessage = "未找到可用的外部播放器")
         } catch (sec: SecurityException) {
             ExternalPlaybackSession.clearSessionIfTokenMatches(context, hosted.token)
+            ExternalMediaProxyServer.stop()
             ExternalProxyService.stop(context)
             ExternalLaunchOutcome(ok = false, errorMessage = "系统拒绝打开外部播放器：${sec.message ?: "权限受限"}")
         } catch (ex: Throwable) {
             if (!launched.get()) {
                 ExternalPlaybackSession.clearSessionIfTokenMatches(context, hosted.token)
+                ExternalMediaProxyServer.stop()
                 ExternalProxyService.stop(context)
             }
             ExternalLaunchOutcome(ok = false, errorMessage = "启动外部播放器失败：${ex.message ?: "未知错误"}")

@@ -25,6 +25,9 @@ data class ExternalPlayerConfig(
     val targetLabel: String,
     val userPicked: Boolean,
     val passDanmaku: Boolean,
+    val batchSize: Int = ExternalPlayerPrefs.DEFAULT_BATCH_SIZE,
+    val autoNextBatch: Boolean = true,
+    val danmakuMode: String = ExternalPlayerPrefs.DANMAKU_MODE_HTTP,
 )
 
 internal object ExternalPlayerPrefs {
@@ -37,6 +40,12 @@ internal object ExternalPlayerPrefs {
     const val TARGET_INTERNAL = "internal"
     const val TARGET_ASK = ""
     const val ACTION_PLAYBACK_RESULT = "com.pili.vrplayer.ACTION_PLAYBACK_RESULT"
+    const val BATCH_ALL = 0
+    const val DEFAULT_BATCH_SIZE = 10
+    const val MAX_BATCH_EPISODES = 60
+    val BATCH_OPTIONS = listOf(1, 5, 10, 20, BATCH_ALL)
+    const val DANMAKU_MODE_HTTP = "http"
+    const val DANMAKU_MODE_CONTENT = "content"
 
     private const val KEY_AUTO_LAUNCH = "auto_launch"
     private const val KEY_AUTO_LAUNCH_CONFIGURED = "auto_launch_configured"
@@ -44,6 +53,9 @@ internal object ExternalPlayerPrefs {
     private const val KEY_TARGET_LABEL = "target_label"
     private const val KEY_USER_PICKED = "user_picked"
     private const val KEY_PASS_DANMAKU = "pass_danmaku"
+    private const val KEY_BATCH_SIZE = "batch_size"
+    private const val KEY_AUTO_NEXT_BATCH = "auto_next_batch"
+    private const val KEY_DANMAKU_MODE = "danmaku_mode"
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -162,18 +174,43 @@ internal object ExternalPlayerPrefs {
     fun readConfig(context: Context): ExternalPlayerConfig {
         ensureDefaultPlayer(context)
         val sp = prefs(context)
+        val rawBatch = sp.getInt(KEY_BATCH_SIZE, DEFAULT_BATCH_SIZE)
+        val batchSize = if (rawBatch in BATCH_OPTIONS) rawBatch else DEFAULT_BATCH_SIZE
+        val dmMode = sp.getString(KEY_DANMAKU_MODE, DANMAKU_MODE_HTTP)
+            ?.takeIf { it == DANMAKU_MODE_HTTP || it == DANMAKU_MODE_CONTENT }
+            ?: DANMAKU_MODE_HTTP
         return ExternalPlayerConfig(
             autoLaunch = sp.getBoolean(KEY_AUTO_LAUNCH, false),
             targetPackage = sp.getString(KEY_TARGET_PACKAGE, TARGET_ASK).orEmpty(),
             targetLabel = sp.getString(KEY_TARGET_LABEL, "").orEmpty(),
             userPicked = sp.getBoolean(KEY_USER_PICKED, false),
             passDanmaku = sp.getBoolean(KEY_PASS_DANMAKU, true),
+            batchSize = batchSize,
+            autoNextBatch = sp.getBoolean(KEY_AUTO_NEXT_BATCH, true),
+            danmakuMode = dmMode,
         )
     }
 
     fun shouldAutoLaunchExternal(context: Context): Boolean {
         val cfg = readConfig(context)
         return cfg.autoLaunch && cfg.targetPackage != TARGET_INTERNAL
+    }
+
+    fun shouldAutoAdvanceExternal(context: Context): Boolean {
+        val cfg = readConfig(context)
+        return cfg.autoNextBatch && cfg.targetPackage != TARGET_INTERNAL && cfg.targetPackage.isNotBlank()
+    }
+
+    fun batchSizeLabel(size: Int): String = when (size) {
+        1 -> "单集"
+        BATCH_ALL -> "剩余全部"
+        else -> "${size}集连播"
+    }
+
+    fun batchChipLabel(size: Int): String = when (size) {
+        1 -> "单集"
+        BATCH_ALL -> "全部"
+        else -> "${size}集"
     }
 
     fun setAutoLaunch(context: Context, enabled: Boolean) {
@@ -186,6 +223,26 @@ internal object ExternalPlayerPrefs {
     fun setPassDanmaku(context: Context, enabled: Boolean) {
         prefs(context).edit()
             .putBoolean(KEY_PASS_DANMAKU, enabled)
+            .apply()
+    }
+
+    fun setBatchSize(context: Context, size: Int) {
+        val normalized = if (size in BATCH_OPTIONS) size else DEFAULT_BATCH_SIZE
+        prefs(context).edit()
+            .putInt(KEY_BATCH_SIZE, normalized)
+            .apply()
+    }
+
+    fun setAutoNextBatch(context: Context, enabled: Boolean) {
+        prefs(context).edit()
+            .putBoolean(KEY_AUTO_NEXT_BATCH, enabled)
+            .apply()
+    }
+
+    fun setDanmakuMode(context: Context, mode: String) {
+        val normalized = if (mode == DANMAKU_MODE_CONTENT) DANMAKU_MODE_CONTENT else DANMAKU_MODE_HTTP
+        prefs(context).edit()
+            .putString(KEY_DANMAKU_MODE, normalized)
             .apply()
     }
 

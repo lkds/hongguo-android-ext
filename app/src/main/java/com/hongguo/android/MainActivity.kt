@@ -73,6 +73,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -182,16 +183,34 @@ class MainActivity : ComponentActivity() {
                     showMessage = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
                 )
             }
+            val lifecycleOwner = LocalLifecycleOwner.current
             LaunchedEffect(model) {
                 ExternalPlaybackSession.progressEvents.collect { progress ->
-                    model.applyExternalPlaybackProgress(progress)
+                    val nextTarget = model.applyExternalPlaybackProgress(progress)
+                    extHost.refresh()
+                    if (nextTarget != null) {
+                        extHost.scheduleAutoNext(nextTarget)
+                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            extHost.consumeAutoNextIfResumed(true)
+                        }
+                    }
+                }
+            }
+            LaunchedEffect(extHost.pendingAutoAdvance) {
+                if (extHost.pendingAutoAdvance != null &&
+                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                ) {
+                    extHost.consumeAutoNextIfResumed(true)
                 }
             }
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 extHost.refresh()
                 ExternalPlaybackSession.consumePendingProgress()?.let { pending ->
-                    model.applyExternalPlaybackProgress(pending)
+                    model.applyExternalPlaybackProgress(pending)?.let { nextTarget ->
+                        extHost.scheduleAutoNext(nextTarget)
+                    }
                 }
+                extHost.consumeAutoNextIfResumed(true)
             }
             LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
                 model.clearRecommendationPreloads(includeSelected = true)

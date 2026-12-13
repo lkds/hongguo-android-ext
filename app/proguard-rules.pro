@@ -5,3 +5,4 @@
 -dontwarn java.lang.invoke.StringConcatFactory
 -keep class com.hongguo.android.extplayer.ExternalProxyService { *; }
 -keep class com.hongguo.android.extplayer.AoLeiProgressReceiver { *; }
+-keep class com.hongguo.android.extplayer.ExternalDanmakuFileProvider { *; }

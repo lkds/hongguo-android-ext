@@ -11,8 +11,8 @@ android {
         applicationId = "com.hongguo.android.ext"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("appVersionCode").orElse("60").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("0.9.3-beta.4-ext.1").get()
+        versionCode = providers.gradleProperty("appVersionCode").orElse("61").get().toInt()
+        versionName = providers.gradleProperty("appVersionName").orElse("0.9.3-beta.4-ext.2").get()
         buildConfigField("String", "UPDATE_REPOSITORY", "\"lkds/hongguo-android-ext\"")
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"\"")
         testInstrumentationRunner = "com.hongguo.android.HongguoTestRunner"
