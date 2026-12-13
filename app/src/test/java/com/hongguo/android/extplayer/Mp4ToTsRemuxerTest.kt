@@ -1,22 +1,12 @@
 package com.hongguo.android.extplayer
 
-import androidx.media3.common.C
-import androidx.media3.common.DataReader
-import androidx.media3.common.Format
-import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.extractor.DefaultExtractorInput
-import androidx.media3.extractor.Extractor
-import androidx.media3.extractor.ExtractorOutput
-import androidx.media3.extractor.PositionHolder
-import androidx.media3.extractor.SeekMap
-import androidx.media3.extractor.TrackOutput
-import androidx.media3.extractor.ts.TsExtractor
+import androidx.media3.common.util.Util
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -46,7 +36,7 @@ internal object TestMp4Fixture {
     private val HEVC_TRAIL = byteArrayOf(0x02, 0x01, 0xD0.toByte(), 0x10, 0x20)
 
     // Valid silent AAC-LC stereo 44100 Hz frame
-    private val AAC_FRAME = byteArrayOf(0x21, 0x00, 0x49, 0x90.toByte(), 0x02, 0x19, 0x00, 0x23, 0x80.toByte())
+    internal val AAC_FRAME = byteArrayOf(0x21, 0x00, 0x49, 0x90.toByte(), 0x02, 0x19, 0x00, 0x23, 0x80.toByte())
 
     private fun box(type: String, payload: ByteArray): ByteArray {
         val out = ByteBuffer.allocate(8 + payload.size)
@@ -391,103 +381,267 @@ class Mp4ToTsRemuxerTest {
         override fun close() = Unit
     }
 
-    private data class TsInspectionResult(
-        val mimes: List<String>,
-        val samples: Int,
-        val tracks: List<Pair<Int, Int>>,
-        val endTracksCalled: Boolean,
-        val seekMapCalled: Boolean,
-        val steps: Int,
-        val seeks: Int,
+    private data class VideoPesInfo(
+        val pts90k: Long,
+        val dts90k: Long,
+        val annexBNaluTypes: List<Int>,
     )
 
-    private fun inspectWithMedia3TsExtractor(tsBytes: ByteArray): TsInspectionResult {
-        val formats = mutableListOf<String>()
-        val tracks = mutableListOf<Pair<Int, Int>>()
-        var samples = 0
-        var endTracksCalled = false
-        var seekMapCalled = false
-        var stream = ByteArrayInputStream(tsBytes)
-        var input = DefaultExtractorInput(stream::read, 0L, tsBytes.size.toLong())
-        @Suppress("DEPRECATION")
-        val extractor = TsExtractor()
-        extractor.init(object : ExtractorOutput {
-            override fun track(id: Int, type: Int): TrackOutput {
-                tracks.add(id to type)
-                return object : TrackOutput {
-                    override fun format(format: Format) {
-                        format.sampleMimeType?.let { formats.add(it) }
-                    }
+    private data class AudioPesInfo(
+        val pts90k: Long,
+        val frameLength: Int,
+        val aacPayload: ByteArray,
+    )
 
-                    override fun sampleData(
-                        input: DataReader,
-                        length: Int,
-                        allowEndOfInput: Boolean,
-                        sampleDataPart: Int,
-                    ): Int {
-                        val skip = ByteArray(minOf(length, 4096))
-                        var rem = length
-                        while (rem > 0) {
-                            val r = input.read(skip, 0, minOf(skip.size, rem))
-                            if (r <= 0) break
-                            rem -= r
-                        }
-                        return length - rem
-                    }
+    private data class ParsedTsSummary(
+        val pmtPid: Int,
+        val pcrPid: Int,
+        val streamTypes: Map<Int, Int>,
+        val pcrValues: List<Long>,
+        val randomAccessCount: Int,
+        val videoPesList: List<VideoPesInfo>,
+        val audioPesList: List<AudioPesInfo>,
+    )
 
-                    override fun sampleData(
-                        data: ParsableByteArray,
-                        length: Int,
-                        sampleDataPart: Int,
-                    ) {
-                        data.skipBytes(length)
-                    }
+    private fun readTimestamp33(buf: ByteArray, off: Int): Long {
+        val b0 = buf[off].toLong() and 0xFFL
+        val b1 = buf[off + 1].toLong() and 0xFFL
+        val b2 = buf[off + 2].toLong() and 0xFFL
+        val b3 = buf[off + 3].toLong() and 0xFFL
+        val b4 = buf[off + 4].toLong() and 0xFFL
+        return (((b0 ushr 1) and 0x07L) shl 30) or
+            (b1 shl 22) or
+            (((b2 ushr 1) and 0x7FL) shl 15) or
+            (b3 shl 7) or
+            ((b4 ushr 1) and 0x7FL)
+    }
 
-                    override fun sampleMetadata(
-                        timeUs: Long,
-                        flags: Int,
-                        size: Int,
-                        offset: Int,
-                        cryptoData: TrackOutput.CryptoData?,
-                    ) {
-                        samples++
-                    }
-                }
-            }
-
-            override fun endTracks() {
-                endTracksCalled = true
-            }
-
-            override fun seekMap(seekMap: SeekMap) {
-                seekMapCalled = true
-            }
-        })
-
-        val pos = PositionHolder()
-        var steps = 0
-        var seeks = 0
-        while (steps++ < 10_000) {
-            when (extractor.read(input, pos)) {
-                Extractor.RESULT_CONTINUE -> continue
-                Extractor.RESULT_SEEK -> {
-                    seeks++
-                    val seekPos = pos.position.coerceIn(0L, tsBytes.size.toLong()).toInt()
-                    stream = ByteArrayInputStream(tsBytes, seekPos, tsBytes.size - seekPos)
-                    input = DefaultExtractorInput(stream::read, seekPos.toLong(), tsBytes.size.toLong())
-                }
-                else -> break
+    private fun splitAnnexBNaluTypes(payload: ByteArray, hevc: Boolean): List<Int> {
+        assertTrue("Video Annex-B payload too short: ${payload.size}", payload.size >= 5)
+        assertEquals(0x00, payload[0].toInt() and 0xFF)
+        assertEquals(0x00, payload[1].toInt() and 0xFF)
+        assertEquals(0x00, payload[2].toInt() and 0xFF)
+        assertEquals(0x01, payload[3].toInt() and 0xFF)
+        val types = mutableListOf<Int>()
+        var i = 0
+        while (i + 4 < payload.size) {
+            if (payload[i] == 0.toByte() &&
+                payload[i + 1] == 0.toByte() &&
+                payload[i + 2] == 0.toByte() &&
+                payload[i + 3] == 1.toByte()
+            ) {
+                val hdr = payload[i + 4].toInt() and 0xFF
+                val naluType = if (hevc) (hdr ushr 1) and 0x3F else hdr and 0x1F
+                types.add(naluType)
+                i += 4
+            } else {
+                i++
             }
         }
-        extractor.release()
-        return TsInspectionResult(
-            mimes = formats,
-            samples = samples,
-            tracks = tracks,
-            endTracksCalled = endTracksCalled,
-            seekMapCalled = seekMapCalled,
-            steps = steps,
-            seeks = seeks,
+        return types
+    }
+
+    private fun inspectMpegTs(tsBytes: ByteArray, hevc: Boolean): ParsedTsSummary {
+        assertTrue("TS output must not be empty", tsBytes.isNotEmpty())
+        assertEquals("TS length must be a multiple of 188", 0, tsBytes.size % 188)
+
+        var pmtPid = -1
+        var pcrPid = -1
+        val streamTypes = linkedMapOf<Int, Int>()
+        val ccByPid = mutableMapOf<Int, Int>()
+        val pcrValues = mutableListOf<Long>()
+        var randomAccessCount = 0
+
+        val activePesByPid = mutableMapOf<Int, ByteArrayOutputStream>()
+        val rawPesByPid = mutableMapOf<Int, MutableList<ByteArray>>()
+
+        fun flushActivePes(pid: Int) {
+            val buf = activePesByPid.remove(pid) ?: return
+            if (buf.size() > 0) {
+                rawPesByPid.getOrPut(pid) { mutableListOf() }.add(buf.toByteArray())
+            }
+        }
+
+        for (offset in tsBytes.indices step 188) {
+            assertEquals("Sync byte mismatch at $offset", 0x47, tsBytes[offset].toInt() and 0xFF)
+            val b1 = tsBytes[offset + 1].toInt() and 0xFF
+            val b2 = tsBytes[offset + 2].toInt() and 0xFF
+            val b3 = tsBytes[offset + 3].toInt() and 0xFF
+
+            assertEquals("Transport error indicator must be 0", 0, b1 and 0x80)
+            val pusi = (b1 and 0x40) != 0
+            val pid = ((b1 and 0x1F) shl 8) or b2
+            val hasAf = (b3 and 0x20) != 0
+            val hasPayload = (b3 and 0x10) != 0
+            val cc = b3 and 0x0F
+
+            if (hasPayload && pid != 0x1FFF) {
+                val prevCc = ccByPid[pid]
+                if (prevCc != null) {
+                    assertEquals(
+                        "Continuity counter mismatch on PID 0x${pid.toString(16)}",
+                        (prevCc + 1) and 0x0F,
+                        cc,
+                    )
+                }
+                ccByPid[pid] = cc
+            }
+
+            var pos = offset + 4
+            val pktEnd = offset + 188
+            if (hasAf) {
+                val afLen = tsBytes[pos++].toInt() and 0xFF
+                assertTrue("Invalid adaptation_field_length=$afLen at $offset", afLen <= 183 && pos + afLen <= pktEnd)
+                if (afLen > 0) {
+                    val afFlags = tsBytes[pos].toInt() and 0xFF
+                    if ((afFlags and 0x40) != 0) randomAccessCount++
+                    if ((afFlags and 0x10) != 0) {
+                        assertTrue("Adaptation field too short for PCR: $afLen", afLen >= 7)
+                        assertTrue("PCR emitted before PMT set pcrPid", pcrPid >= 0)
+                        assertEquals("PCR PID mismatch", pcrPid, pid)
+                        val p0 = tsBytes[pos + 1].toLong() and 0xFFL
+                        val p1 = tsBytes[pos + 2].toLong() and 0xFFL
+                        val p2 = tsBytes[pos + 3].toLong() and 0xFFL
+                        val p3 = tsBytes[pos + 4].toLong() and 0xFFL
+                        val p4 = tsBytes[pos + 5].toLong() and 0xFFL
+                        val pcrBase = (p0 shl 25) or (p1 shl 17) or (p2 shl 9) or (p3 shl 1) or ((p4 ushr 7) and 0x01L)
+                        pcrValues.add(pcrBase)
+                    }
+                }
+                pos += afLen
+            }
+
+            if (!hasPayload || pos >= pktEnd) continue
+
+            if (pid == 0x0000) {
+                assertTrue("PAT packet must have PUSI=1", pusi)
+                val pointerField = tsBytes[pos++].toInt() and 0xFF
+                assertEquals(0, pointerField)
+                val secStart = pos
+                assertEquals(0x00, tsBytes[secStart].toInt() and 0xFF)
+                val hdrHi = tsBytes[secStart + 1].toInt() and 0xFF
+                assertTrue("PAT section_syntax_indicator must be 1", (hdrHi and 0x80) != 0)
+                val secLen = ((hdrHi and 0x0F) shl 8) or (tsBytes[secStart + 2].toInt() and 0xFF)
+                val totalSecLen = 3 + secLen
+                assertTrue("PAT section exceeds TS packet", secStart + totalSecLen <= pktEnd)
+                val secBytes = tsBytes.copyOfRange(secStart, secStart + totalSecLen)
+                assertEquals("PAT CRC-32/MPEG-2 mismatch", 0, Util.crc32(secBytes, 0, totalSecLen, -1))
+                var p = 8
+                while (p + 4 <= totalSecLen - 4) {
+                    val progNum = ((secBytes[p].toInt() and 0xFF) shl 8) or (secBytes[p + 1].toInt() and 0xFF)
+                    val progPid = ((secBytes[p + 2].toInt() and 0x1F) shl 8) or (secBytes[p + 3].toInt() and 0xFF)
+                    if (progNum == 1) pmtPid = progPid
+                    p += 4
+                }
+                assertEquals(0x1000, pmtPid)
+            } else if (pid == pmtPid && pmtPid >= 0) {
+                assertTrue("PMT packet must have PUSI=1", pusi)
+                val pointerField = tsBytes[pos++].toInt() and 0xFF
+                assertEquals(0, pointerField)
+                val secStart = pos
+                assertEquals(0x02, tsBytes[secStart].toInt() and 0xFF)
+                val hdrHi = tsBytes[secStart + 1].toInt() and 0xFF
+                assertTrue("PMT section_syntax_indicator must be 1", (hdrHi and 0x80) != 0)
+                val secLen = ((hdrHi and 0x0F) shl 8) or (tsBytes[secStart + 2].toInt() and 0xFF)
+                val totalSecLen = 3 + secLen
+                assertTrue("PMT section exceeds TS packet", secStart + totalSecLen <= pktEnd)
+                val secBytes = tsBytes.copyOfRange(secStart, secStart + totalSecLen)
+                assertEquals("PMT CRC-32/MPEG-2 mismatch", 0, Util.crc32(secBytes, 0, totalSecLen, -1))
+                pcrPid = ((secBytes[8].toInt() and 0x1F) shl 8) or (secBytes[9].toInt() and 0xFF)
+                val progInfoLen = ((secBytes[10].toInt() and 0x0F) shl 8) or (secBytes[11].toInt() and 0xFF)
+                var p = 12 + progInfoLen
+                while (p + 5 <= totalSecLen - 4) {
+                    val streamType = secBytes[p].toInt() and 0xFF
+                    val esPid = ((secBytes[p + 1].toInt() and 0x1F) shl 8) or (secBytes[p + 2].toInt() and 0xFF)
+                    val esInfoLen = ((secBytes[p + 3].toInt() and 0x0F) shl 8) or (secBytes[p + 4].toInt() and 0xFF)
+                    streamTypes[esPid] = streamType
+                    p += 5 + esInfoLen
+                }
+            } else if (pid == 0x0100 || pid == 0x0101) {
+                if (pusi) {
+                    flushActivePes(pid)
+                    activePesByPid[pid] = ByteArrayOutputStream()
+                }
+                val stream = activePesByPid[pid]
+                assertNotNull("Orphaned continuation PES packet on PID 0x${pid.toString(16)}", stream)
+                stream!!.write(tsBytes, pos, pktEnd - pos)
+            }
+        }
+        flushActivePes(0x0100)
+        flushActivePes(0x0101)
+
+        val videoPesList = mutableListOf<VideoPesInfo>()
+        var prevVideoDts = Long.MIN_VALUE
+        for (pes in rawPesByPid[0x0100].orEmpty()) {
+            assertTrue("Video PES header truncated", pes.size >= 9)
+            assertEquals(0x00, pes[0].toInt() and 0xFF)
+            assertEquals(0x00, pes[1].toInt() and 0xFF)
+            assertEquals(0x01, pes[2].toInt() and 0xFF)
+            assertEquals(0xE0, pes[3].toInt() and 0xFF)
+            val ptsDtsFlags = (pes[7].toInt() and 0xC0) ushr 6
+            val hdrDataLen = pes[8].toInt() and 0xFF
+            val elemStart = 9 + hdrDataLen
+            assertTrue(elemStart <= pes.size)
+            assertTrue("Video PES must carry PTS", (ptsDtsFlags and 0x02) != 0 && hdrDataLen >= 5)
+            val pts = readTimestamp33(pes, 9)
+            val dts = if ((ptsDtsFlags and 0x01) != 0) {
+                assertTrue(hdrDataLen >= 10)
+                readTimestamp33(pes, 14)
+            } else pts
+            assertTrue("Video PTS ($pts) must be >= DTS ($dts)", pts >= dts)
+            assertTrue("Video DTS regressed: $dts < $prevVideoDts", dts >= prevVideoDts)
+            prevVideoDts = dts
+            val elem = pes.copyOfRange(elemStart, pes.size)
+            videoPesList.add(VideoPesInfo(pts90k = pts, dts90k = dts, annexBNaluTypes = splitAnnexBNaluTypes(elem, hevc)))
+        }
+
+        val audioPesList = mutableListOf<AudioPesInfo>()
+        var prevAudioPts = Long.MIN_VALUE
+        for (pes in rawPesByPid[0x0101].orEmpty()) {
+            assertTrue("Audio PES header truncated", pes.size >= 9)
+            assertEquals(0x00, pes[0].toInt() and 0xFF)
+            assertEquals(0x00, pes[1].toInt() and 0xFF)
+            assertEquals(0x01, pes[2].toInt() and 0xFF)
+            assertEquals(0xC0, pes[3].toInt() and 0xFF)
+            val pesPacketLen = ((pes[4].toInt() and 0xFF) shl 8) or (pes[5].toInt() and 0xFF)
+            val ptsDtsFlags = (pes[7].toInt() and 0xC0) ushr 6
+            val hdrDataLen = pes[8].toInt() and 0xFF
+            val elemStart = 9 + hdrDataLen
+            assertTrue(elemStart <= pes.size)
+            assertTrue("Audio PES must carry PTS", (ptsDtsFlags and 0x02) != 0 && hdrDataLen >= 5)
+            val pts = readTimestamp33(pes, 9)
+            assertTrue("Audio PTS must strictly increase: $pts <= $prevAudioPts", pts > prevAudioPts)
+            prevAudioPts = pts
+
+            val elem = pes.copyOfRange(elemStart, pes.size)
+            assertEquals("Audio PES packet length mismatch", 8 + elem.size, pesPacketLen)
+            assertTrue("Audio ADTS frame missing", elem.size >= 7)
+            assertEquals(0xFF, elem[0].toInt() and 0xFF)
+            assertEquals(0xF1, elem[1].toInt() and 0xFF)
+            val profileMinus1 = (elem[2].toInt() ushr 6) and 0x03
+            val freqIdx = (elem[2].toInt() ushr 2) and 0x0F
+            val chan = ((elem[2].toInt() and 0x01) shl 2) or ((elem[3].toInt() ushr 6) and 0x03)
+            val frameLen = ((elem[3].toInt() and 0x03) shl 11) or
+                ((elem[4].toInt() and 0xFF) shl 3) or
+                ((elem[5].toInt() ushr 5) and 0x07)
+            assertEquals(1, profileMinus1)
+            assertEquals(4, freqIdx)
+            assertEquals(2, chan)
+            assertEquals(elem.size, frameLen)
+
+            val aacPayload = elem.copyOfRange(7, elem.size)
+            assertArrayEquals(TestMp4Fixture.AAC_FRAME, aacPayload)
+            audioPesList.add(AudioPesInfo(pts90k = pts, frameLength = frameLen, aacPayload = aacPayload))
+        }
+
+        return ParsedTsSummary(
+            pmtPid = pmtPid,
+            pcrPid = pcrPid,
+            streamTypes = streamTypes,
+            pcrValues = pcrValues,
+            randomAccessCount = randomAccessCount,
+            videoPesList = videoPesList,
+            audioPesList = audioPesList,
         )
     }
 
@@ -509,16 +663,22 @@ class Mp4ToTsRemuxerTest {
         Mp4ToTsRemuxer.remux(source, parsed, out)
         val ts = out.toByteArray()
 
-        assertTrue(ts.isNotEmpty())
-        assertEquals(0, ts.size % 188)
-        for (i in ts.indices step 188) {
-            assertEquals(0x47, ts[i].toInt() and 0xFF)
-        }
+        val summary = inspectMpegTs(ts, hevc = false)
+        assertEquals(0x1000, summary.pmtPid)
+        assertEquals(0x0100, summary.pcrPid)
+        assertEquals(mapOf(0x0100 to 0x1B, 0x0101 to 0x0F), summary.streamTypes)
+        assertTrue("Expected >= 2 PCR values, got ${summary.pcrValues}", summary.pcrValues.size >= 2)
+        assertTrue(summary.pcrValues.first() >= 90_000L)
+        assertTrue(summary.pcrValues.last() > summary.pcrValues.first())
+        assertEquals(2, summary.randomAccessCount)
 
-        val info = inspectWithMedia3TsExtractor(ts)
-        assertTrue("Expected video/avc in $info", info.mimes.contains("video/avc"))
-        assertTrue("Expected audio/mp4a-latm in $info", info.mimes.contains("audio/mp4a-latm"))
-        assertTrue("Expected extracted samples, got $info", info.samples >= 4)
+        assertEquals(4, summary.videoPesList.size)
+        assertEquals(listOf(9, 7, 8, 5), summary.videoPesList[0].annexBNaluTypes)
+        assertEquals(listOf(9, 1), summary.videoPesList[1].annexBNaluTypes)
+        assertEquals(listOf(9, 7, 8, 5), summary.videoPesList[2].annexBNaluTypes)
+        assertEquals(listOf(9, 1), summary.videoPesList[3].annexBNaluTypes)
+
+        assertEquals(4, summary.audioPesList.size)
     }
 
     @Test
@@ -535,10 +695,19 @@ class Mp4ToTsRemuxerTest {
         Mp4ToTsRemuxer.remux(source, parsed, out)
         val ts = out.toByteArray()
 
-        assertEquals(0, ts.size % 188)
-        val info = inspectWithMedia3TsExtractor(ts)
-        assertTrue("Expected video/hevc in $info", info.mimes.contains("video/hevc"))
-        assertTrue("Expected audio/mp4a-latm in $info", info.mimes.contains("audio/mp4a-latm"))
-        assertTrue("Expected extracted samples, got $info", info.samples >= 4)
+        val summary = inspectMpegTs(ts, hevc = true)
+        assertEquals(0x1000, summary.pmtPid)
+        assertEquals(0x0100, summary.pcrPid)
+        assertEquals(mapOf(0x0100 to 0x24, 0x0101 to 0x0F), summary.streamTypes)
+        assertTrue("Expected >= 2 PCR values, got ${summary.pcrValues}", summary.pcrValues.size >= 2)
+        assertTrue(summary.pcrValues.last() > summary.pcrValues.first())
+
+        assertEquals(4, summary.videoPesList.size)
+        assertEquals(listOf(35, 32, 33, 34, 19), summary.videoPesList[0].annexBNaluTypes)
+        assertEquals(listOf(35, 1), summary.videoPesList[1].annexBNaluTypes)
+        assertEquals(listOf(35, 32, 33, 34, 19), summary.videoPesList[2].annexBNaluTypes)
+        assertEquals(listOf(35, 1), summary.videoPesList[3].annexBNaluTypes)
+
+        assertEquals(4, summary.audioPesList.size)
     }
 }
